@@ -1,0 +1,11 @@
+name: valence_pkpd
+description: Pure-Dart pharmacokinetic (PK), pharmacodynamic (PD), receptor tolerance ODE, OU-Kalman lab calibration, and DDI harm-reduction engine for The Valence Project.
+version: 0.1.0
+repository: https://github.com/Mizauka/ValencePKPD
+
+environment:
+  sdk: ^3.8.0
+
+dev_dependencies:
+  lints: ^6.0.0
+  test: ^1.25.0
