@@ -99,7 +99,13 @@ String? classifyDrugDdiGroup(DrugRecord? drug) {
   if (drug.source == DrugSource.hrt || drug.category == 'Endocrine') {
     return 'hrt_endocrine';
   }
+  final idLow = drug.drugId.toLowerCase();
+  final nameLow = drug.name.toLowerCase();
+  if (idLow.contains('lithium') || nameLow.contains('lithium')) {
+    return 'lithium';
+  }
   return switch (drug.category) {
+    'Antipsychotic' => 'antipsychotic',
     'Opioid' => 'opioid',
     'Dissociative' => 'dissociative',
     'Stimulant' => 'stimulant',
