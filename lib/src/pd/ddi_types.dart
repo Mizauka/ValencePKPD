@@ -1,0 +1,140 @@
+enum DdiSeverity { danger, unsafe, caution, synergy, lowRisk }
+
+bool isHighRiskDdi(DdiSeverity severity) =>
+    severity == DdiSeverity.danger || severity == DdiSeverity.unsafe;
+
+DdiSeverity parseDdiSeverity(String? raw) => switch (raw) {
+  'danger' => DdiSeverity.danger,
+  'unsafe' => DdiSeverity.unsafe,
+  'caution' => DdiSeverity.caution,
+  'synergy' => DdiSeverity.synergy,
+  _ => DdiSeverity.lowRisk,
+};
+
+class DdiClassInfo {
+  const DdiClassInfo({
+    required this.id,
+    required this.zhCn,
+    required this.zhTw,
+    required this.en,
+    required this.ja,
+    required this.examples,
+    this.journalOnly = false,
+  });
+
+  final String id;
+  final String zhCn;
+  final String zhTw;
+  final String en;
+  final String ja;
+  final String examples;
+  final bool journalOnly;
+
+  String labelForCode(String localeName) => switch (localeName) {
+    'en' => en,
+    'zhTW' => zhTw,
+    'ja' => ja,
+    _ => zhCn,
+  };
+
+  factory DdiClassInfo.fromJson(
+    Map<String, dynamic> json, {
+    Set<String> journalOnlySet = const {},
+  }) {
+    final id = json['id']?.toString() ?? '';
+    final zhCn = (json['zh_cn'] ?? json['zh'])?.toString() ?? id;
+    return DdiClassInfo(
+      id: id,
+      zhCn: zhCn,
+      zhTw: json['zh_tw']?.toString() ?? zhCn,
+      en: json['en']?.toString() ?? zhCn,
+      ja: json['ja']?.toString() ?? zhCn,
+      examples: json['examples']?.toString() ?? '',
+      journalOnly: json['journal_only'] == true || journalOnlySet.contains(id),
+    );
+  }
+}
+
+class DdiInteraction {
+  const DdiInteraction({
+    required this.a,
+    required this.b,
+    required this.severity,
+    required this.zhCn,
+    required this.zhTw,
+    required this.en,
+    required this.ja,
+  });
+
+  final String a;
+  final String b;
+  final DdiSeverity severity;
+  final String zhCn;
+  final String zhTw;
+  final String en;
+  final String ja;
+
+  String get zhSummary => zhCn;
+  String get enSummary => en;
+
+  String summaryForCode(String localeName) => switch (localeName) {
+    'en' => en,
+    'zhTW' => zhTw,
+    'ja' => ja,
+    _ => zhCn,
+  };
+
+  factory DdiInteraction.fromJson(Map<String, dynamic> json) {
+    final zhCn = (json['zh_cn'] ?? json['zh_summary'])?.toString() ?? '';
+    return DdiInteraction(
+      a: json['a']?.toString() ?? '',
+      b: json['b']?.toString() ?? '',
+      severity: parseDdiSeverity(json['severity']?.toString()),
+      zhCn: zhCn,
+      zhTw: json['zh_tw']?.toString() ?? zhCn,
+      en: (json['en'] ?? json['en_summary'])?.toString() ?? zhCn,
+      ja: json['ja']?.toString() ?? zhCn,
+    );
+  }
+}
+
+class ActiveDdiWarning {
+  const ActiveDdiWarning({
+    required this.id,
+    required this.drugAId,
+    required this.drugBId,
+    required this.drugAName,
+    required this.drugBName,
+    required this.classA,
+    required this.classB,
+    required this.severity,
+    required this.zhCnSummary,
+    required this.zhTwSummary,
+    required this.enSummary,
+    required this.jaSummary,
+    required this.activeUntilH,
+  });
+
+  final String id;
+  final String drugAId;
+  final String drugBId;
+  final String drugAName;
+  final String drugBName;
+  final String classA;
+  final String classB;
+  final DdiSeverity severity;
+  final String zhCnSummary;
+  final String zhTwSummary;
+  final String enSummary;
+  final String jaSummary;
+  final double activeUntilH;
+
+  String get zhSummary => zhCnSummary;
+
+  String summaryForCode(String localeName) => switch (localeName) {
+    'en' => enSummary,
+    'zhTW' => zhTwSummary,
+    'ja' => jaSummary,
+    _ => zhCnSummary,
+  };
+}
