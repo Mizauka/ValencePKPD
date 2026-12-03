@@ -298,9 +298,154 @@ void main() {
         resolveDrug: engine.getDrug,
       );
       expect(snap.hasHighRiskDdi, isTrue);
+      expect(snap.hasElevatedHarmRisk, isTrue);
       expect(snap.recentDosesWithin24h.length, 2);
+      expect(snap.recentDosesForMember('alter_1').length, 1);
+      expect(snap.doseLoadFor('journal_clonazepam')?.evaluation.tier,
+          DoseSeverityTier.common);
       expect(snap.effectFor('journal_clonazepam')?.isActive, isTrue);
       expect(snap.concentrationForGroup('clonazepam')?.effective, greaterThan(0));
+    });
+
+    test('detects Lithium + Psychedelic danger DDI, Antipsychotic + Opioid unsafe DDI, and 24h danger dose load', () {
+      final lithium = DrugRecord.fromRawJson({
+        'drug_id': 'journal_lithium',
+        'name': 'Lithium',
+        'category': 'Other',
+        'model_type': 'one_compartment',
+        'group_id': 'lithium',
+        'dose_unit': 'mg',
+        'routes': [
+          {'route': 'oral', 'unit': 'mg'},
+        ],
+        'display_unit': 'mg/L',
+        'molecular_weight': 6.94,
+        'depot_model': false,
+        'parameters': {'ka': 1.0, 'half_life': 24.0, 'vd': 45.0, 'f': 1.0},
+      });
+      final lsd = DrugRecord.fromRawJson({
+        'drug_id': 'journal_lsd',
+        'name': 'LSD',
+        'category': 'Psychedelic',
+        'ddi_class': 'psychedelic',
+        'model_type': 'one_compartment',
+        'group_id': 'lsd',
+        'dose_unit': 'µg',
+        'routes': [
+          {'route': 'oral', 'unit': 'µg'},
+        ],
+        'display_unit': 'ng/mL',
+        'molecular_weight': 323.43,
+        'depot_model': false,
+        'parameters': {'ka': 1.2, 'half_life': 3.6, 'vd': 40.0, 'f': 0.71},
+      });
+      final risperidone = DrugRecord.fromRawJson({
+        'drug_id': 'journal_risperidone',
+        'name': 'Risperidone',
+        'category': 'Antipsychotic',
+        'model_type': 'one_compartment',
+        'group_id': 'risperidone',
+        'dose_unit': 'mg',
+        'routes': [
+          {'route': 'oral', 'unit': 'mg'},
+        ],
+        'display_unit': 'ng/mL',
+        'molecular_weight': 410.49,
+        'depot_model': false,
+        'parameters': {'ka': 1.5, 'half_life': 20.0, 'vd': 90.0, 'f': 0.7},
+      });
+      final oxycodone = DrugRecord.fromRawJson({
+        'drug_id': 'journal_oxycodone',
+        'name': 'Oxycodone',
+        'category': 'Opioid',
+        'ddi_class': 'opioid',
+        'model_type': 'one_compartment',
+        'group_id': 'oxycodone',
+        'dose_unit': 'mg',
+        'routes': [
+          {'route': 'oral', 'unit': 'mg'},
+        ],
+        'display_unit': 'ng/mL',
+        'molecular_weight': 315.36,
+        'depot_model': false,
+        'parameters': {'ka': 1.5, 'half_life': 4.0, 'vd': 180.0, 'f': 0.65},
+      });
+
+      expect(classifyDrugDdiGroup(lithium), 'lithium');
+      expect(classifyDrugDdiGroup(risperidone), 'antipsychotic');
+
+      const t0 = 500000.0;
+      final byId = {
+        lithium.drugId: lithium,
+        lsd.drugId: lsd,
+        risperidone.drugId: risperidone,
+        oxycodone.drugId: oxycodone,
+      };
+      final liLsdDdi = evaluateActiveInteractions(
+        const [
+          DoseRecord(
+            doseId: 'li-1',
+            drugId: 'journal_lithium',
+            doseAmount: 600,
+            timestamp: t0,
+            route: 'oral',
+          ),
+          DoseRecord(
+            doseId: 'lsd-1',
+            drugId: 'journal_lsd',
+            doseAmount: 0.1,
+            timestamp: t0 + 1,
+            route: 'oral',
+          ),
+        ],
+        (id) => byId[id],
+        nowH: t0 + 2,
+      );
+      expect(liLsdDdi.any((w) => w.severity == DdiSeverity.danger), isTrue);
+
+      final apOpiDdi = evaluateActiveInteractions(
+        const [
+          DoseRecord(
+            doseId: 'ap-1',
+            drugId: 'journal_risperidone',
+            doseAmount: 2,
+            timestamp: t0,
+            route: 'oral',
+          ),
+          DoseRecord(
+            doseId: 'op-1',
+            drugId: 'journal_oxycodone',
+            doseAmount: 50,
+            timestamp: t0 + 1,
+            route: 'oral',
+          ),
+        ],
+        (id) => byId[id],
+        nowH: t0 + 2,
+      );
+      expect(apOpiDdi.any((w) => w.severity == DdiSeverity.unsafe), isTrue);
+
+      // High cumulative oxycodone dose (50 mg >= 45 mg danger tier) flags hasDangerDose
+      final dangerSnap = buildPharmacologicalSnapshotAt(
+        epochH: t0 + 2,
+        pkResults: const [],
+        calibrationBands: const {},
+        effectSeries: const [],
+        toleranceStates: const [],
+        allDoses: const [
+          DoseRecord(
+            doseId: 'op-hi',
+            drugId: 'journal_oxycodone',
+            doseAmount: 50,
+            timestamp: t0 + 1,
+            route: 'oral',
+          ),
+        ],
+        resolveDrug: (id) => byId[id],
+      );
+      expect(dangerSnap.hasDangerDose, isTrue);
+      expect(dangerSnap.hasElevatedHarmRisk, isTrue);
+      expect(dangerSnap.dangerDoseLoads.first.drugId, 'journal_oxycodone');
     });
   });
 }

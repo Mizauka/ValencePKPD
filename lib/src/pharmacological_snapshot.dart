@@ -4,6 +4,7 @@ import 'pd/effect_curve.dart';
 import 'pd/therapeutic_range.dart';
 import 'pd/tolerance.dart';
 import 'types.dart';
+import 'units.dart';
 
 /// Instantaneous PK concentration state for one substance/group at a queried
 /// timestamp.
@@ -94,13 +95,40 @@ class DrugTolerancePoint {
   final String? crossToleranceGroup;
 }
 
+/// Cumulative 24-hour dose load and harm-reduction severity evaluation for one
+/// substance at a queried timestamp.
+class DrugDoseLoadPoint {
+  const DrugDoseLoadPoint({
+    required this.drugId,
+    required this.drugName,
+    this.zhName,
+    required this.totalInTierUnit,
+    required this.tierUnit,
+    required this.doseCount24h,
+    required this.evaluation,
+  });
+
+  final String drugId;
+  final String drugName;
+  final String? zhName;
+  final double totalInTierUnit;
+  final String tierUnit;
+  final int doseCount24h;
+  final DoseSeverityEvaluation evaluation;
+
+  bool get isDanger => evaluation.tier == DoseSeverityTier.danger;
+  bool get isStrongOrAbove =>
+      evaluation.tier == DoseSeverityTier.strong ||
+      evaluation.tier == DoseSeverityTier.danger;
+}
+
 /// Read-only cross-domain snapshot of a user's complete pharmacological state
 /// at an arbitrary point in time (`epochH`, hours since Unix epoch).
 ///
 /// Serves as the stable anti-corruption port between Pillar 1 (Medication /
 /// PK-PD / Safety) and future Pillar 2 (Feelings & Mood correlation) and
 /// Pillar 3 (Multiplicity / Plurality fronting attribution) modules without
-/// leaking `EngineStore` internals or mutating simulation state.
+/// leaking store internals or mutating simulation state.
 class PharmacologicalSnapshot {
   const PharmacologicalSnapshot({
     required this.epochH,
@@ -109,6 +137,7 @@ class PharmacologicalSnapshot {
     required this.tolerances,
     required this.activeDdiWarnings,
     required this.recentDosesWithin24h,
+    this.doseLoads24h = const [],
   });
 
   final double epochH;
@@ -117,6 +146,7 @@ class PharmacologicalSnapshot {
   final List<DrugTolerancePoint> tolerances;
   final List<ActiveDdiWarning> activeDdiWarnings;
   final List<DoseRecord> recentDosesWithin24h;
+  final List<DrugDoseLoadPoint> doseLoads24h;
 
   List<DrugEffectPoint> get activeEffects =>
       effects.where((e) => e.isActive).toList(growable: false);
@@ -126,6 +156,21 @@ class PharmacologicalSnapshot {
 
   DdiSeverity? get maxDdiSeverity =>
       activeDdiWarnings.isEmpty ? null : activeDdiWarnings.first.severity;
+
+  List<DrugDoseLoadPoint> get dangerDoseLoads =>
+      doseLoads24h.where((d) => d.isDanger).toList(growable: false);
+
+  bool get hasDangerDose => doseLoads24h.any((d) => d.isDanger);
+
+  /// Unified harm-reduction flag combining high-risk DDIs, danger-tier 24h
+  /// cumulative doses, and acute caution-threshold exceedance (e.g. BZD >= 85%).
+  bool get hasElevatedHarmRisk =>
+      hasHighRiskDdi || hasDangerDose || effects.any((e) => e.aboveCaution);
+
+  List<DoseRecord> recentDosesForMember(String? memberId) => [
+    for (final d in recentDosesWithin24h)
+      if (d.memberId == memberId) d,
+  ];
 
   DrugEffectPoint? effectFor(String drugId) {
     for (final e in effects) {
@@ -151,6 +196,13 @@ class PharmacologicalSnapshot {
     }
     return null;
   }
+
+  DrugDoseLoadPoint? doseLoadFor(String drugId) {
+    for (final d in doseLoads24h) {
+      if (d.drugId == drugId) return d;
+    }
+    return null;
+  }
 }
 
 /// Pure function building a [PharmacologicalSnapshot] at [epochH] from
@@ -165,6 +217,7 @@ PharmacologicalSnapshot buildPharmacologicalSnapshotAt({
   required DrugRecord? Function(String drugId) resolveDrug,
   DdiConfig ddiConfig = DdiConfig.defaultConfig,
   bool applyTolerance = true,
+  double weightKg = 60.0,
 }) {
   final concentrations = <DrugConcentrationPoint>[
     for (final r in pkResults)
@@ -270,6 +323,44 @@ PharmacologicalSnapshot buildPharmacologicalSnapshotAt({
       if (d.timestamp <= epochH && d.timestamp >= epochH - 24.0) d,
   ]..sort((a, b) => b.timestamp.compareTo(a.timestamp));
 
+  // Aggregate 24h cumulative dose loads & harm-reduction severity tiers
+  final grouped24h = <String, List<DoseRecord>>{};
+  for (final d in recent24h) {
+    grouped24h.putIfAbsent(d.drugId, () => []).add(d);
+  }
+  final doseLoads24h = <DrugDoseLoadPoint>[];
+  for (final entry in grouped24h.entries) {
+    final drug = resolveDrug(entry.key);
+    if (drug == null || !isEffectJournalDrug(drug)) continue;
+    final list = entry.value;
+    final tiers = getDosageTiers(drug, list.first.route);
+    if (tiers == null) continue;
+    final density = drug.parameters['density_g_per_ml'] ?? 1.0;
+    var totalInTierUnit = 0.0;
+    for (final d in list) {
+      totalInTierUnit += mgToDoseUnit(
+        d.doseAmount,
+        tiers.unit,
+        densityGPerMl: density,
+        weightKg: weightKg,
+      );
+    }
+    doseLoads24h.add(
+      DrugDoseLoadPoint(
+        drugId: drug.drugId,
+        drugName: drug.name,
+        zhName: drug.zhName,
+        totalInTierUnit: totalInTierUnit,
+        tierUnit: tiers.unit,
+        doseCount24h: list.length,
+        evaluation: evaluateDoseSeverity(totalInTierUnit, tiers),
+      ),
+    );
+  }
+  doseLoads24h.sort(
+    (a, b) => b.evaluation.dangerRatio.compareTo(a.evaluation.dangerRatio),
+  );
+
   return PharmacologicalSnapshot(
     epochH: epochH,
     concentrations: List.unmodifiable(concentrations),
@@ -277,5 +368,6 @@ PharmacologicalSnapshot buildPharmacologicalSnapshotAt({
     tolerances: List.unmodifiable(tolerances),
     activeDdiWarnings: List.unmodifiable(ddiWarnings),
     recentDosesWithin24h: List.unmodifiable(recent24h),
+    doseLoads24h: List.unmodifiable(doseLoads24h),
   );
 }
