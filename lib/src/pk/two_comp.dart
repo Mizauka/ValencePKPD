@@ -1,0 +1,161 @@
+import 'dart:math' as math;
+
+import 'one_comp.dart';
+
+class TwoCompartmentParams {
+  const TwoCompartmentParams({
+    required this.f,
+    required this.ka,
+    required this.alpha,
+    required this.beta,
+    required this.k21,
+    required this.isOneCompDegenerate,
+  });
+
+  final double f;
+  final double ka;
+  final double alpha;
+  final double beta;
+  final double k21;
+  final bool isOneCompDegenerate;
+}
+
+TwoCompartmentParams createTwoCompartment(Map<String, double> params) {
+  final halfLife = params['half_life'] ?? 0;
+  final rawBio = params['bioavailability'];
+  final f = (rawBio != null && rawBio > 0) ? rawBio : 1.0;
+  final rawKa = params['ka'];
+  final ka = (rawKa != null && rawKa > 0) ? rawKa : 0.6;
+  final rawK12 = params['k12'];
+  final k12 = (rawK12 != null && rawK12 >= 0) ? rawK12 : 0.0;
+  final rawK21 = params['k21'];
+  final k21 = (rawK21 != null && rawK21 >= 0) ? rawK21 : 0.04;
+
+  if (k12 <= 1e-12 || k21 <= 1e-12) {
+    final ke = halfLife > 0
+        ? math.ln2 / halfLife
+        : (params['k10'] ?? params['k_clear'] ?? 0.01579);
+    return TwoCompartmentParams(
+      f: f,
+      ka: ka,
+      alpha: ke,
+      beta: ke,
+      k21: ke,
+      isOneCompDegenerate: true,
+    );
+  }
+
+  final rawK10 = params['k10'];
+  if (rawK10 != null && rawK10 > 0 && halfLife <= 0) {
+    final k10 = rawK10;
+    final s = k10 + k12 + k21;
+    final p = k10 * k21;
+    final disc = math.sqrt(math.max(0.0, s * s - 4 * p));
+    return TwoCompartmentParams(
+      f: f,
+      ka: ka,
+      alpha: 0.5 * (s + disc),
+      beta: 0.5 * (s - disc),
+      k21: k21,
+      isOneCompDegenerate: false,
+    );
+  }
+
+  final betaTarget = halfLife > 0 ? math.ln2 / halfLife : 0.01579;
+  if (k21 > betaTarget + 1e-9) {
+    final k10 = (betaTarget * (k12 + k21 - betaTarget)) / (k21 - betaTarget);
+    final s = k10 + k12 + k21;
+    final p = k10 * k21;
+    final disc = math.sqrt(math.max(0.0, s * s - 4 * p));
+    return TwoCompartmentParams(
+      f: f,
+      ka: ka,
+      alpha: 0.5 * (s + disc),
+      beta: 0.5 * (s - disc),
+      k21: k21,
+      isOneCompDegenerate: false,
+    );
+  }
+
+  final k10 = betaTarget;
+  final s = k10 + k12 + k21;
+  final p = k10 * k21;
+  final disc = math.sqrt(math.max(0.0, s * s - 4 * p));
+  return TwoCompartmentParams(
+    f: f,
+    ka: ka,
+    alpha: 0.5 * (s + disc),
+    beta: 0.5 * (s - disc),
+    k21: k21,
+    isOneCompDegenerate: false,
+  );
+}
+
+double twoCompartmentAmount(
+  double tau,
+  double doseMg,
+  TwoCompartmentParams model,
+) {
+  if (tau < 0 || doseMg <= 0 || model.f <= 0 || model.ka <= 0) return 0;
+
+  if (model.isOneCompDegenerate) {
+    return oneCompartmentAmount(
+      tau,
+      doseMg,
+      OneCompartmentParams(ka: model.ka, ke: model.beta, f: model.f),
+    );
+  }
+
+  final f = model.f;
+  final ka = model.ka;
+  final alpha = model.alpha;
+  final beta = model.beta;
+  final k21 = model.k21;
+
+  const eps = 1e-8;
+  final scale = doseMg * f * ka;
+
+  final eqKaAlpha = (ka - alpha).abs() < eps;
+  final eqKaBeta = (ka - beta).abs() < eps;
+  final eqAlphaBeta = (alpha - beta).abs() < eps;
+
+  if (eqKaAlpha && eqAlphaBeta) {
+    final r = ka;
+    final val =
+        scale * math.exp(-r * tau) * (tau + 0.5 * (k21 - r) * tau * tau);
+    return val > 0 ? val : 0;
+  }
+
+  if (eqKaAlpha) return _twoCompDoublePole(tau, scale, k21, ka, beta);
+  if (eqKaBeta) return _twoCompDoublePole(tau, scale, k21, ka, alpha);
+  if (eqAlphaBeta) return _twoCompDoublePole(tau, scale, k21, alpha, ka);
+
+  final a = (k21 - ka) / ((alpha - ka) * (beta - ka));
+  final b = (k21 - alpha) / ((ka - alpha) * (beta - alpha));
+  final c = (k21 - beta) / ((ka - beta) * (alpha - beta));
+
+  final val =
+      scale *
+      (a * math.exp(-ka * tau) +
+          b * math.exp(-alpha * tau) +
+          c * math.exp(-beta * tau));
+  return val > 0 ? val : 0;
+}
+
+double _twoCompDoublePole(
+  double tau,
+  double scale,
+  double k21,
+  double r,
+  double q,
+) {
+  final diff = q - r;
+  final cDouble = (k21 - r) / diff;
+  final cSingleQ = (k21 - q) / (diff * diff);
+  final cSingleR = -cSingleQ;
+  final val =
+      scale *
+      ((cDouble * tau + cSingleR) * math.exp(-r * tau) +
+          cSingleQ * math.exp(-q * tau));
+  return val > 0 ? val : 0;
+}

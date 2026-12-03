@@ -1,0 +1,342 @@
+import 'dart:math' as math;
+
+import '../types.dart';
+import 'math.dart';
+import 'one_comp.dart';
+
+double analytic3CompartmentCascade(
+  double tau,
+  double doseMg,
+  double f,
+  double k1,
+  double k2,
+  double k3,
+) => stable3StepAmount(tau, doseMg, f, k1, k2, k3);
+
+double depotInjectionAmount(
+  double tau,
+  double doseMg,
+  Map<String, double> parameters,
+  double molarFactor, {
+  double? k3Override,
+  double k1Scale = 1.0,
+}) {
+  final fracFast = (parameters['frac_fast'] ?? 0.5).clamp(0.0, 1.0);
+  final k1Fast = (parameters['k1_fast'] ?? 0.1) * k1Scale;
+  final k1Slow = (parameters['k1_slow'] ?? 0.01) * k1Scale;
+  final k2 = parameters['hydrolysis_k2'] ?? 0.0;
+  final formationFrac = parameters['formation_frac'] ?? 1.0;
+  final k3 =
+      k3Override ??
+      parameters['depot_clearance'] ??
+      parameters['k_clear'] ??
+      0.041;
+
+  final f = formationFrac * molarFactor;
+  final doseFast = doseMg * fracFast;
+  final doseSlow = doseMg * (1.0 - fracFast);
+
+  return stable3StepAmount(tau, doseFast, f, k1Fast, k2, k3) +
+      stable3StepAmount(tau, doseSlow, f, k1Slow, k2, k3);
+}
+
+double depotOralAmount(
+  double tau,
+  double doseMg,
+  Map<String, double> parameters,
+  double molarFactor, {
+  double? k3Override,
+}) {
+  final ka = parameters['oral_ka'] ?? parameters['ka'] ?? 0.32;
+  final k2 = parameters['oral_k2'] ?? 0.0;
+  final k3 =
+      k3Override ?? parameters['oral_ke'] ?? parameters['k_clear'] ?? 0.41;
+  final oralBio =
+      parameters['oral_bioavailability'] ??
+      parameters['bioavailability'] ??
+      0.03;
+  final f = oralBio * molarFactor;
+  if (k2 > 0) {
+    return stable3StepAmount(tau, doseMg, f, ka, k2, k3);
+  }
+  return stable2StepAmount(tau, doseMg, f, ka, k3);
+}
+
+const List<({SublingualTier key, double hold, double theta})>
+_sublingualAnchors = [
+  (key: SublingualTier.quick, hold: 2, theta: 0.01),
+  (key: SublingualTier.casual, hold: 5, theta: 0.04),
+  (key: SublingualTier.standard, hold: 10, theta: 0.11),
+  (key: SublingualTier.strict, hold: 15, theta: 0.18),
+];
+
+const double _sublingualKAbs = 1.8;
+
+double _sublingualDissolveIntegral(double holdMin) {
+  final kWash = math.ln2 / (5.0 / 60.0);
+  const r = _sublingualKAbs + _sublingualKAbs;
+  final tH = holdMin / 60.0;
+  return ((_sublingualKAbs * kWash) / (kWash - r)) *
+      ((1.0 - math.exp(-r * tH)) / r - (1.0 - math.exp(-kWash * tH)) / kWash);
+}
+
+double sublingualHoldToTheta(double holdMin) {
+  if (!(holdMin > 0)) return 0;
+  final h = math.max(1.0, holdMin);
+  final last = _sublingualAnchors.last;
+  if (h >= last.hold) {
+    final scaled =
+        last.theta *
+        (_sublingualDissolveIntegral(h) /
+            _sublingualDissolveIntegral(last.hold));
+    return scaled.clamp(0.0, 1.0);
+  }
+  for (var i = 0; i < _sublingualAnchors.length - 1; i++) {
+    final a = _sublingualAnchors[i];
+    final b = _sublingualAnchors[i + 1];
+    if (h >= a.hold && h <= b.hold) {
+      final span = b.hold - a.hold;
+      final frac = (h - a.hold) / (span == 0 ? 1.0 : span);
+      return (a.theta + (b.theta - a.theta) * frac).clamp(0.0, 1.0);
+    }
+  }
+  final first = _sublingualAnchors[0];
+  final second = _sublingualAnchors[1];
+  final span = second.hold - first.hold;
+  final slope = (second.theta - first.theta) / (span == 0 ? 1.0 : span);
+  return (first.theta + (h - first.hold) * slope).clamp(0.0, 1.0);
+}
+
+double resolveSublingualTheta(
+  DoseExtras? extras,
+  Map<String, double>? parameters,
+) {
+  if (extras?.sublingualTheta != null && extras!.sublingualTheta!.isFinite) {
+    return extras.sublingualTheta!.clamp(0.0, 1.0);
+  }
+  if (extras?.sublingualHoldMin != null &&
+      extras!.sublingualHoldMin!.isFinite) {
+    return sublingualHoldToTheta(extras.sublingualHoldMin!);
+  }
+  if (extras?.sublingualTier != null) {
+    final paramKey = 'sl_theta_${extras!.sublingualTier!.id}';
+    if (parameters != null && parameters[paramKey] != null) {
+      return parameters[paramKey]!.clamp(0.0, 1.0);
+    }
+    for (final a in _sublingualAnchors) {
+      if (a.key == extras.sublingualTier) return a.theta;
+    }
+  }
+  return parameters?['sl_theta_standard'] ?? 0.11;
+}
+
+double sublingualDualAmount(
+  double tau,
+  double doseMg,
+  Map<String, double> parameters,
+  double molarFactor,
+  DoseExtras? extras,
+  double k3,
+) {
+  if (tau < 0 || doseMg <= 0) return 0;
+
+  final theta = resolveSublingualTheta(extras, parameters);
+  final k1Fast = parameters['sl_ka'] ?? _sublingualKAbs;
+  final k2Mucosal = parameters['hydrolysis_k2'] ?? 0.0;
+  final kClearBase = parameters['k_clear'] ?? 0.41;
+  final kElimSL = parameters['sl_k_elim'] ?? 1.2;
+  final k3Fast = k2Mucosal == 0
+      ? k3 * (kElimSL / math.max(1e-6, kClearBase))
+      : k3;
+
+  final k1Slow = parameters['oral_ka'] ?? 0.32;
+  final k2Slow = parameters['oral_k2'] ?? 0.0;
+  final oralBio = parameters['oral_bioavailability'] ?? 0.03;
+
+  final doseMucosal = doseMg * theta;
+  final doseSwallowed = doseMg * (1.0 - theta);
+
+  final mucosal = theta > 0
+      ? stable3StepAmount(
+          tau,
+          doseMucosal,
+          molarFactor,
+          k1Fast,
+          k2Mucosal,
+          k3Fast,
+        )
+      : 0.0;
+  final swallowed = (1.0 - theta) > 0
+      ? stable3StepAmount(
+          tau,
+          doseSwallowed,
+          oralBio * molarFactor,
+          k1Slow,
+          k2Slow,
+          k3,
+        )
+      : 0.0;
+
+  return mucosal + swallowed;
+}
+
+double gelSiteBioavailability(
+  Map<String, double> parameters,
+  DoseExtras? extras,
+) {
+  final site = extras?.gelSite ?? GelSite.arm;
+  if (site == GelSite.scrotal && parameters['gel_scrotal'] != null) {
+    return parameters['gel_scrotal']!;
+  }
+  if (site == GelSite.thigh && parameters['gel_thigh'] != null) {
+    return parameters['gel_thigh']!;
+  }
+  if (site == GelSite.arm && parameters['gel_arm'] != null) {
+    return parameters['gel_arm']!;
+  }
+  return parameters['bioavailability'] ?? parameters['gel_arm'] ?? 0.05;
+}
+
+const double _patchMinGapH = 1.0;
+const double _patchGraceH = 24.0;
+const double _patchFallbackMaxH = 240.0;
+
+Map<String, double> pairPatchRemovals(
+  List<DoseRecord> doses,
+  String Function(DoseRecord dose) getGroupKey,
+) {
+  final wearHoursMap = <String, double>{};
+
+  double? getWearOverride(DoseRecord d) {
+    final w = d.extras?.patchWearH;
+    return (w != null && w.isFinite && w > 0) ? w : null;
+  }
+
+  final applies =
+      doses.where((d) => d.route.toLowerCase() == 'patchapply').toList()
+        ..sort((a, b) {
+          var cmp = a.timestamp.compareTo(b.timestamp);
+          if (cmp != 0) return cmp;
+          final wa = getWearOverride(a) ?? double.infinity;
+          final wb = getWearOverride(b) ?? double.infinity;
+          cmp = wa.compareTo(wb);
+          if (cmp != 0) return cmp;
+          cmp = a.doseAmount.compareTo(b.doseAmount);
+          if (cmp != 0) return cmp;
+          cmp = (a.extras?.releaseRateUgDay ?? 0).compareTo(
+            b.extras?.releaseRateUgDay ?? 0,
+          );
+          if (cmp != 0) return cmp;
+          cmp = a.drugId.compareTo(b.drugId);
+          if (cmp != 0) return cmp;
+          return a.doseId.compareTo(b.doseId);
+        });
+
+  final removes =
+      doses.where((d) => d.route.toLowerCase() == 'patchremove').toList()
+        ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
+
+  final pairedApplyIds = <String>{};
+  var activeQueue = <DoseRecord>[];
+  var nextIdx = 0;
+
+  for (final rem in removes) {
+    final remGroup = getGroupKey(rem);
+    while (nextIdx < applies.length &&
+        applies[nextIdx].timestamp <= rem.timestamp - _patchMinGapH) {
+      activeQueue.add(applies[nextIdx++]);
+    }
+
+    activeQueue = activeQueue.where((app) {
+      final wear = getWearOverride(app);
+      return wear == null ||
+          app.timestamp + wear + _patchGraceH >= rem.timestamp;
+    }).toList();
+
+    final matchIdx = activeQueue.indexWhere(
+      (app) => remGroup.isEmpty || getGroupKey(app) == remGroup,
+    );
+    if (matchIdx >= 0) {
+      final app = activeQueue[matchIdx];
+      final wearH = rem.timestamp - app.timestamp;
+      if (wearH > 0) wearHoursMap[app.doseId] = wearH;
+      pairedApplyIds.add(app.doseId);
+      activeQueue.removeAt(matchIdx);
+      continue;
+    }
+
+    var k = nextIdx - 1;
+    while (k >= 0 &&
+        remGroup.isNotEmpty &&
+        getGroupKey(applies[k]) != remGroup) {
+      k--;
+    }
+    if (k < 0) continue;
+
+    var start = k;
+    while (start > 0 && applies[start - 1].timestamp == applies[k].timestamp) {
+      start--;
+    }
+    for (var idx = start; idx <= k; idx++) {
+      final app = applies[idx];
+      if (remGroup.isNotEmpty && getGroupKey(app) != remGroup) continue;
+      if (pairedApplyIds.contains(app.doseId)) continue;
+      final maxHorizon = (getWearOverride(app) ?? 0) + _patchFallbackMaxH;
+      if (rem.timestamp <= app.timestamp + maxHorizon &&
+          rem.timestamp > app.timestamp) {
+        wearHoursMap[app.doseId] = rem.timestamp - app.timestamp;
+        pairedApplyIds.add(app.doseId);
+        break;
+      }
+    }
+  }
+
+  return wearHoursMap;
+}
+
+double patchOrPelletAmount(
+  double tau,
+  double doseMg,
+  Map<String, double> parameters,
+  double molarFactor,
+  double wearH,
+  double releaseRateUGPerDay,
+  double k3,
+) {
+  if (tau < 0) return 0;
+  final safeWear = wearH > 0 ? wearH : double.maxFinite;
+  final f = (parameters['bioavailability'] ?? 1.0) * molarFactor;
+
+  double rateMgH = 0;
+  if (releaseRateUGPerDay > 0) {
+    rateMgH = (releaseRateUGPerDay / 24000.0) * f;
+  } else if ((parameters['default_rate_mg_h'] ?? 0) > 0) {
+    rateMgH = parameters['default_rate_mg_h']! * f;
+  }
+
+  if (rateMgH > 0) {
+    final safeK3 = math.max(1e-6, k3);
+    if (tau <= safeWear) {
+      return (rateMgH / safeK3) * (1.0 - math.exp(-safeK3 * tau));
+    }
+    return (rateMgH / safeK3) *
+        (1.0 - math.exp(-safeK3 * safeWear)) *
+        math.exp(-safeK3 * (tau - safeWear));
+  }
+
+  if (doseMg <= 0) return 0;
+  final k1 = parameters['patch_k1'] ?? parameters['ka'] ?? 0.0075;
+  if (tau <= safeWear) {
+    return oneCompartmentAmount(
+      tau,
+      doseMg,
+      OneCompartmentParams(ka: k1, ke: k3, f: f),
+    );
+  }
+  final atRemoval = oneCompartmentAmount(
+    safeWear,
+    doseMg,
+    OneCompartmentParams(ka: k1, ke: k3, f: f),
+  );
+  return atRemoval * math.exp(-k3 * (tau - safeWear));
+}

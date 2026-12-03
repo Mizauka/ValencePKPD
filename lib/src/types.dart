@@ -1,0 +1,792 @@
+enum ModelType {
+  oneCompartment('one_compartment'),
+  twoCompartment('two_compartment'),
+  multiCompartment('multi_compartment'),
+  biExponential('bi_exponential'),
+  zeroOrderPatch('zero_order_patch'),
+  widmarkBac('widmark_bac'),
+  trackedOnly('tracked_only');
+
+  const ModelType(this.id);
+  final String id;
+
+  static ModelType fromId(String? raw) {
+    for (final v in ModelType.values) {
+      if (v.id == raw) return v;
+    }
+    return ModelType.oneCompartment;
+  }
+}
+
+enum DrugSource { hrt, journal, custom }
+
+enum JournalGroup {
+  common('common'),
+  prescription('prescription'),
+  chinaClass2('china_class2'),
+  chinaClass1('china_class1'),
+  blackZone('black_zone');
+
+  const JournalGroup(this.id);
+  final String id;
+
+  static JournalGroup? fromId(String? raw) {
+    for (final value in JournalGroup.values) {
+      if (value.id == raw) return value;
+    }
+    return null;
+  }
+}
+
+enum CalibrationModelType {
+  ratio('ratio'),
+  ouKalman('ou-kalman');
+
+  const CalibrationModelType(this.id);
+  final String id;
+
+  static CalibrationModelType fromId(String? raw) => raw == 'ou-kalman'
+      ? CalibrationModelType.ouKalman
+      : CalibrationModelType.ratio;
+}
+
+enum SublingualTier {
+  quick('quick'),
+  casual('casual'),
+  standard('standard'),
+  strict('strict');
+
+  const SublingualTier(this.id);
+  final String id;
+
+  static SublingualTier? fromId(String? raw) {
+    for (final v in SublingualTier.values) {
+      if (v.id == raw) return v;
+    }
+    return null;
+  }
+}
+
+enum GelSite {
+  arm('arm'),
+  thigh('thigh'),
+  scrotal('scrotal');
+
+  const GelSite(this.id);
+  final String id;
+
+  static GelSite? fromId(String? raw) {
+    for (final v in GelSite.values) {
+      if (v.id == raw) return v;
+    }
+    return null;
+  }
+}
+
+class DoseExtras {
+  const DoseExtras({
+    this.sublingualTier,
+    this.sublingualHoldMin,
+    this.sublingualTheta,
+    this.gelSite,
+    this.releaseRateUgDay,
+    this.patchWearH,
+  });
+
+  final SublingualTier? sublingualTier;
+  final double? sublingualHoldMin;
+  final double? sublingualTheta;
+  final GelSite? gelSite;
+  final double? releaseRateUgDay;
+  final double? patchWearH;
+
+  DoseExtras copyWith({
+    SublingualTier? sublingualTier,
+    double? sublingualHoldMin,
+    double? sublingualTheta,
+    GelSite? gelSite,
+    double? releaseRateUgDay,
+    double? patchWearH,
+  }) => DoseExtras(
+    sublingualTier: sublingualTier ?? this.sublingualTier,
+    sublingualHoldMin: sublingualHoldMin ?? this.sublingualHoldMin,
+    sublingualTheta: sublingualTheta ?? this.sublingualTheta,
+    gelSite: gelSite ?? this.gelSite,
+    releaseRateUgDay: releaseRateUgDay ?? this.releaseRateUgDay,
+    patchWearH: patchWearH ?? this.patchWearH,
+  );
+
+  factory DoseExtras.fromJson(Map<String, dynamic> json) => DoseExtras(
+    sublingualTier: SublingualTier.fromId(json['sublingual_tier']?.toString()),
+    sublingualHoldMin: (json['sublingual_hold_min'] as num?)?.toDouble(),
+    sublingualTheta: (json['sublingual_theta'] as num?)?.toDouble(),
+    gelSite: GelSite.fromId(json['gel_site']?.toString()),
+    releaseRateUgDay: (json['release_rate_ug_day'] as num?)?.toDouble(),
+    patchWearH: (json['patch_wear_h'] as num?)?.toDouble(),
+  );
+
+  Map<String, dynamic> toJson() => {
+    if (sublingualTier != null) 'sublingual_tier': sublingualTier!.id,
+    if (sublingualHoldMin != null) 'sublingual_hold_min': sublingualHoldMin,
+    if (sublingualTheta != null) 'sublingual_theta': sublingualTheta,
+    if (gelSite != null) 'gel_site': gelSite!.id,
+    if (releaseRateUgDay != null) 'release_rate_ug_day': releaseRateUgDay,
+    if (patchWearH != null) 'patch_wear_h': patchWearH,
+  };
+}
+
+class DurationPhase {
+  const DurationPhase({
+    this.onsetH,
+    this.comeupH,
+    this.peakH,
+    this.offsetH,
+    this.afterH,
+    this.totalH,
+  });
+
+  final double? onsetH;
+  final double? comeupH;
+  final double? peakH;
+  final double? offsetH;
+  final double? afterH;
+  final double? totalH;
+
+  factory DurationPhase.fromJson(Map<String, dynamic> json) => DurationPhase(
+    onsetH: (json['onset_h'] as num?)?.toDouble(),
+    comeupH: (json['comeup_h'] as num?)?.toDouble(),
+    peakH: (json['peak_h'] as num?)?.toDouble(),
+    offsetH: (json['offset_h'] as num?)?.toDouble(),
+    afterH: (json['after_h'] as num?)?.toDouble(),
+    totalH: (json['total_h'] as num?)?.toDouble(),
+  );
+
+  Map<String, dynamic> toJson() => {
+    if (onsetH != null) 'onset_h': onsetH,
+    if (comeupH != null) 'comeup_h': comeupH,
+    if (peakH != null) 'peak_h': peakH,
+    if (offsetH != null) 'offset_h': offsetH,
+    if (afterH != null) 'after_h': afterH,
+    if (totalH != null) 'total_h': totalH,
+  };
+}
+
+class RouteInfo {
+  const RouteInfo({required this.route, required this.unit});
+
+  final String route;
+  final String unit;
+
+  factory RouteInfo.fromJson(Map<String, dynamic> json) => RouteInfo(
+    route: json['route']?.toString() ?? 'oral',
+    unit: json['unit']?.toString() ?? 'mg',
+  );
+
+  Map<String, dynamic> toJson() => {'route': route, 'unit': unit};
+}
+
+/// Pharmacodynamic engine mode governing how a substance is rendered and
+/// simulated across the PK chart, Effect chart, and Tolerance engine:
+/// - [pkOnly]: Endocrine / HRT molecules (E2, P4, T) — PK chart only with
+///   target concentration bands; same-molecule esters merge both curve & card.
+/// - [occupancy]: Target-occupancy therapies (SSRIs, SNRIs, TCAs, maintenance
+///   antipsychotics, mood stabilizers) — receptor/transporter occupancy
+///   `Occ(t) = C / (C + IC50)` with therapeutic window bands (e.g. 70%–85% SERT
+///   or 60%–80% D2), zero acute tolerance loss, same-target curves merged while
+///   molecule cards remain separate.
+/// - [acuteTolerance]: Acute psychoactive agents (BZDs, dissociatives,
+///   stimulants, opioids, psychedelics, caffeine) — Hill PD curve with dynamic
+///   `EC50 / R(t)` right-shift, shared target tolerance `R(t)`, and same-target
+///   curve merging with separate molecule cards.
+enum PdMode {
+  pkOnly('pk_only'),
+  occupancy('occupancy'),
+  acuteTolerance('acute_tolerance');
+
+  const PdMode(this.id);
+  final String id;
+
+  static PdMode? fromId(String? raw) {
+    if (raw == null || raw.isEmpty) return null;
+    return switch (raw.trim().toLowerCase()) {
+      'pk_only' || 'hrt' => PdMode.pkOnly,
+      'occupancy' || 'maintenance' || 'steady_state' || 'chronic' =>
+        PdMode.occupancy,
+      'acute_tolerance' || 'acute' => PdMode.acuteTolerance,
+      _ => null,
+    };
+  }
+}
+
+class DrugRecord {
+  const DrugRecord({
+    required this.drugId,
+    required this.name,
+    this.zhName,
+    this.aliases = const [],
+    this.tags = const [],
+    this.category,
+    this.ddiClass,
+    this.pdMode,
+    this.journalGroup,
+    this.generalGroup,
+    required this.modelType,
+    required this.groupId,
+    required this.doseUnit,
+    required this.routes,
+    required this.displayUnit,
+    required this.molecularWeight,
+    required this.depotModel,
+    this.allometricWeight = false,
+    this.trackedOnly = false,
+    this.estimatedPk = false,
+    required this.parameters,
+    this.routeParams,
+    this.durationPhases,
+    required this.source,
+  });
+
+  final String drugId;
+  final String name;
+  final String? zhName;
+  final List<String> aliases;
+  final List<String> tags;
+  final String? category;
+  final String? ddiClass;
+  final PdMode? pdMode;
+  final JournalGroup? journalGroup;
+  final String? generalGroup;
+  final ModelType modelType;
+  final String groupId;
+  final String doseUnit;
+  final List<RouteInfo> routes;
+  final String displayUnit;
+  final double molecularWeight;
+  final bool depotModel;
+  final bool allometricWeight;
+  final bool trackedOnly;
+  final bool estimatedPk;
+  final Map<String, double> parameters;
+  final Map<String, Map<String, double>>? routeParams;
+  final Map<String, DurationPhase>? durationPhases;
+  final DrugSource source;
+
+  static DrugSource inferSource(String id) {
+    if (id.startsWith('hrt_')) return DrugSource.hrt;
+    if (id.startsWith('journal_')) return DrugSource.journal;
+    return DrugSource.custom;
+  }
+
+  factory DrugRecord.fromRawJson(Map<String, dynamic> raw) {
+    final drugId = raw['drug_id']?.toString() ?? '';
+    final doseUnit = raw['dose_unit']?.toString() ?? 'mg';
+    final rawRoutes = raw['routes'] as List<dynamic>?;
+    final routes = (rawRoutes != null && rawRoutes.isNotEmpty)
+        ? rawRoutes
+              .map(
+                (r) => RouteInfo.fromJson(Map<String, dynamic>.from(r as Map)),
+              )
+              .toList()
+        : [RouteInfo(route: 'oral', unit: doseUnit)];
+    final modelType = ModelType.fromId(raw['model_type']?.toString());
+
+    final rawParams = raw['parameters'] as Map?;
+    final params = <String, double>{};
+    rawParams?.forEach((k, v) {
+      if (v is num) params[k.toString()] = v.toDouble();
+    });
+
+    Map<String, Map<String, double>>? routeParams;
+    if (raw['route_params'] is Map) {
+      routeParams = {};
+      (raw['route_params'] as Map).forEach((k, v) {
+        if (v is Map) {
+          final inner = <String, double>{};
+          v.forEach((ik, iv) {
+            if (iv is num) inner[ik.toString()] = iv.toDouble();
+          });
+          routeParams![k.toString().toLowerCase()] = inner;
+        }
+      });
+    }
+
+    Map<String, DurationPhase>? durationPhases;
+    if (raw['duration_phases'] is Map) {
+      durationPhases = {};
+      (raw['duration_phases'] as Map).forEach((k, v) {
+        if (v is Map) {
+          durationPhases![k.toString()] = DurationPhase.fromJson(
+            Map<String, dynamic>.from(v),
+          );
+        }
+      });
+    }
+
+    return DrugRecord(
+      drugId: drugId,
+      name: raw['name']?.toString() ?? '',
+      zhName: raw['zh_name']?.toString(),
+      aliases:
+          (raw['aliases'] as List<dynamic>?)
+              ?.map((e) => e.toString())
+              .toList() ??
+          const [],
+      tags:
+          (raw['tags'] as List<dynamic>?)?.map((e) => e.toString()).toList() ??
+          const [],
+      category: raw['category']?.toString(),
+      ddiClass: raw['ddi_class']?.toString(),
+      pdMode: PdMode.fromId(raw['pd_mode']?.toString()),
+      journalGroup: JournalGroup.fromId(raw['journal_group']?.toString()),
+      generalGroup:
+          raw['general_group']?.toString() ??
+          (drugId.startsWith('hrt_') ? 'hrt' : null),
+      modelType: modelType,
+      groupId: raw['group_id']?.toString() ?? '',
+      doseUnit: doseUnit,
+      routes: routes,
+      displayUnit: raw['display_unit']?.toString() ?? '',
+      molecularWeight: (raw['molecular_weight'] as num?)?.toDouble() ?? 0.0,
+      depotModel: raw['depot_model'] == true,
+      allometricWeight: raw['allometric_weight'] == true,
+      trackedOnly:
+          raw['tracked_only'] == true || modelType == ModelType.trackedOnly,
+      estimatedPk: raw['estimated_pk'] == true,
+      parameters: params,
+      routeParams: routeParams,
+      durationPhases: durationPhases,
+      source:
+          (raw['source'] == 'general' ||
+              raw['source'] == 'hrt' ||
+              raw['general_group'] != null)
+          ? DrugSource.hrt
+          : inferSource(drugId),
+    );
+  }
+
+  Map<String, dynamic> toRawJson() => {
+    'drug_id': drugId,
+    'name': name,
+    if (zhName != null && zhName!.isNotEmpty) 'zh_name': zhName,
+    if (aliases.isNotEmpty) 'aliases': aliases,
+    if (tags.isNotEmpty) 'tags': tags,
+    if (category != null) 'category': category,
+    if (ddiClass != null && ddiClass!.isNotEmpty) 'ddi_class': ddiClass,
+    if (pdMode != null) 'pd_mode': pdMode!.id,
+    if (journalGroup != null) 'journal_group': journalGroup!.id,
+    if (generalGroup != null) 'general_group': generalGroup,
+    'model_type': modelType.id,
+    'group_id': groupId,
+    'dose_unit': doseUnit,
+    'routes': routes.map((r) => r.toJson()).toList(),
+    'display_unit': displayUnit,
+    'molecular_weight': molecularWeight,
+    'depot_model': depotModel,
+    if (allometricWeight) 'allometric_weight': true,
+    if (trackedOnly) 'tracked_only': true,
+    if (estimatedPk) 'estimated_pk': true,
+    'parameters': parameters,
+    if (routeParams != null) 'route_params': routeParams,
+    if (durationPhases != null)
+      'duration_phases': durationPhases!.map((k, v) => MapEntry(k, v.toJson())),
+  };
+}
+
+class DoseRecord {
+  const DoseRecord({
+    required this.doseId,
+    required this.drugId,
+    required this.doseAmount,
+    required this.timestamp,
+    required this.route,
+    this.inputUnit,
+    this.extras,
+    this.memberId,
+  });
+
+  final String doseId;
+  final String drugId;
+  final double doseAmount;
+  final double timestamp;
+  final String route;
+  final String? inputUnit;
+  final DoseExtras? extras;
+
+  /// Optional system member / alter ID for future Multiplicity/Plurality
+  /// attribution. Omitted from serialized JSON when null or empty.
+  final String? memberId;
+
+  factory DoseRecord.fromJson(Map<String, dynamic> json) {
+    final rawMember = json['member_id']?.toString().trim();
+    return DoseRecord(
+      doseId: json['dose_id']?.toString() ?? '',
+      drugId: json['drug_id']?.toString() ?? '',
+      doseAmount: (json['dose_amount'] as num?)?.toDouble() ?? 0.0,
+      timestamp: (json['timestamp'] as num?)?.toDouble() ?? 0.0,
+      route: json['route']?.toString() ?? 'oral',
+      inputUnit: json['input_unit']?.toString(),
+      extras: json['extras'] is Map
+          ? DoseExtras.fromJson(Map<String, dynamic>.from(json['extras'] as Map))
+          : null,
+      memberId: (rawMember != null && rawMember.isNotEmpty) ? rawMember : null,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'dose_id': doseId,
+    'drug_id': drugId,
+    'dose_amount': doseAmount,
+    'timestamp': timestamp,
+    'route': route,
+    if (inputUnit != null) 'input_unit': inputUnit,
+    if (extras != null) 'extras': extras!.toJson(),
+    if (memberId != null && memberId!.isNotEmpty) 'member_id': memberId,
+  };
+}
+
+class SimulationOutput {
+  const SimulationOutput({
+    required this.timeH,
+    required this.concentrations,
+    required this.drugName,
+    this.zhName,
+    required this.groupId,
+    required this.displayUnit,
+    required this.molecularWeight,
+  });
+
+  final List<double> timeH;
+  final List<double> concentrations;
+  final String drugName;
+  final String? zhName;
+  final String groupId;
+  final String displayUnit;
+  final double molecularWeight;
+}
+
+class CalibrationBand {
+  const CalibrationBand({
+    required this.calibrated,
+    required this.ci95Low,
+    required this.ci95High,
+    required this.ci68Low,
+    required this.ci68High,
+  });
+
+  final List<double> calibrated;
+  final List<double> ci95Low;
+  final List<double> ci95High;
+  final List<double> ci68Low;
+  final List<double> ci68High;
+}
+
+class LabResult {
+  const LabResult({
+    required this.id,
+    required this.timeH,
+    required this.concValue,
+    required this.unit,
+    required this.groupId,
+  });
+
+  final String id;
+  final double timeH;
+  final double concValue;
+  final String unit;
+  final String groupId;
+
+  factory LabResult.fromJson(Map<String, dynamic> json) => LabResult(
+    id: json['id']?.toString() ?? '',
+    timeH: (json['time_h'] as num?)?.toDouble() ?? 0.0,
+    concValue: (json['conc_value'] as num?)?.toDouble() ?? 0.0,
+    unit: json['unit']?.toString() ?? 'pg/mL',
+    groupId: json['group_id']?.toString() ?? '',
+  );
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'time_h': timeH,
+    'conc_value': concValue,
+    'unit': unit,
+    'group_id': groupId,
+  };
+}
+
+class PlanScheduleSlot {
+  const PlanScheduleSlot({
+    required this.id,
+    required this.weekday,
+    required this.time,
+    required this.doseAmount,
+    this.route,
+    this.doseUnit,
+  });
+
+  final String id;
+  final int weekday; // 1 = Monday .. 7 = Sunday
+  final String time; // 'HH:mm'
+  final double doseAmount;
+  final String? route; // Optional per-slot route override; falls back to Plan.route
+  final String? doseUnit; // Optional per-slot unit override; falls back to Plan.doseUnit
+
+  int get minutesFromMidnight {
+    final parts = time.split(':');
+    if (parts.length != 2) return 9 * 60;
+    final h = (int.tryParse(parts[0]) ?? 9).clamp(0, 23);
+    final m = (int.tryParse(parts[1]) ?? 0).clamp(0, 59);
+    return h * 60 + m;
+  }
+
+  PlanScheduleSlot copyWith({
+    String? id,
+    int? weekday,
+    String? time,
+    double? doseAmount,
+    String? route,
+    String? doseUnit,
+  }) => PlanScheduleSlot(
+    id: id ?? this.id,
+    weekday: weekday ?? this.weekday,
+    time: time ?? this.time,
+    doseAmount: doseAmount ?? this.doseAmount,
+    route: route ?? this.route,
+    doseUnit: doseUnit ?? this.doseUnit,
+  );
+
+  factory PlanScheduleSlot.fromJson(Map<String, dynamic> json) =>
+      PlanScheduleSlot(
+        id: json['id']?.toString() ?? '',
+        weekday: ((json['weekday'] as num?)?.toInt() ?? 1).clamp(1, 7),
+        time: json['time']?.toString() ?? '09:00',
+        doseAmount:
+            (json['doseAmount'] as num?)?.toDouble() ??
+            (json['dose_amount'] as num?)?.toDouble() ??
+            0.0,
+        route: json['route']?.toString(),
+        doseUnit:
+            json['doseUnit']?.toString() ?? json['dose_unit']?.toString(),
+      );
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'weekday': weekday,
+    'time': time,
+    'doseAmount': doseAmount,
+    if (route != null && route!.isNotEmpty) 'route': route,
+    if (doseUnit != null && doseUnit!.isNotEmpty) 'doseUnit': doseUnit,
+  };
+}
+
+class Plan {
+  const Plan({
+    required this.id,
+    required this.name,
+    required this.description,
+    required this.createdAt,
+    required this.updatedAt,
+    required this.drugId,
+    required this.drugName,
+    required this.route,
+    required this.doseUnit,
+    required this.weekdays,
+    required this.slots,
+    this.reminderEnabled = false,
+  });
+
+  final String id;
+  final String name;
+  final String description;
+  final String createdAt;
+  final String updatedAt;
+  final String drugId;
+  final String drugName;
+  final String route;
+  final String doseUnit;
+  final List<int> weekdays;
+  final List<PlanScheduleSlot> slots;
+  final bool reminderEnabled;
+
+  bool get isConfigured => drugId.isNotEmpty && slots.isNotEmpty;
+
+  String routeForSlot(PlanScheduleSlot slot) =>
+      (slot.route != null && slot.route!.isNotEmpty) ? slot.route! : route;
+
+  String doseUnitForSlot(PlanScheduleSlot slot) =>
+      (slot.doseUnit != null && slot.doseUnit!.isNotEmpty)
+      ? slot.doseUnit!
+      : doseUnit;
+
+  List<PlanScheduleSlot> slotsForWeekday(int weekday) {
+    final list = slots.where((s) => s.weekday == weekday).toList()
+      ..sort((a, b) => a.minutesFromMidnight.compareTo(b.minutesFromMidnight));
+    return list;
+  }
+
+  List<double> get distinctDoseAmounts {
+    final seen = <String, double>{};
+    for (final s in slots) {
+      if (s.doseAmount > 0) {
+        seen[s.doseAmount.toStringAsFixed(6)] = s.doseAmount;
+      }
+    }
+    return seen.values.toList();
+  }
+
+  bool get hasVaryingDoses {
+    final signatures = <String>{};
+    for (final s in slots) {
+      final r = routeForSlot(s).toLowerCase();
+      if (s.doseAmount > 0 || r == 'patchremove') {
+        signatures.add('${s.doseAmount.toStringAsFixed(6)}|$r');
+      }
+    }
+    return signatures.length > 1;
+  }
+
+  /// Finds the nearest schedule slot within the day (preferring today's weekday
+  /// slots when available, otherwise matching by time-of-day across all slots).
+  PlanScheduleSlot? nearestSlotForTime(DateTime now) {
+    if (slots.isEmpty) return null;
+    final todaySlots = slotsForWeekday(now.weekday);
+    final candidates = todaySlots.isNotEmpty ? todaySlots : slots;
+    final nowMinutes = now.hour * 60 + now.minute;
+    PlanScheduleSlot? best;
+    var bestDiff = 24 * 60 + 1;
+    for (final s in candidates) {
+      final rawDiff = (s.minutesFromMidnight - nowMinutes).abs();
+      final circularDiff = rawDiff < (1440 - rawDiff)
+          ? rawDiff
+          : (1440 - rawDiff);
+      if (best == null || circularDiff < bestDiff) {
+        best = s;
+        bestDiff = circularDiff;
+      }
+    }
+    return best;
+  }
+
+  Plan copyWith({
+    String? id,
+    String? name,
+    String? description,
+    String? createdAt,
+    String? updatedAt,
+    String? drugId,
+    String? drugName,
+    String? route,
+    String? doseUnit,
+    List<int>? weekdays,
+    List<PlanScheduleSlot>? slots,
+    bool? reminderEnabled,
+  }) => Plan(
+    id: id ?? this.id,
+    name: name ?? this.name,
+    description: description ?? this.description,
+    createdAt: createdAt ?? this.createdAt,
+    updatedAt: updatedAt ?? this.updatedAt,
+    drugId: drugId ?? this.drugId,
+    drugName: drugName ?? this.drugName,
+    route: route ?? this.route,
+    doseUnit: doseUnit ?? this.doseUnit,
+    weekdays: weekdays ?? this.weekdays,
+    slots: slots ?? this.slots,
+    reminderEnabled: reminderEnabled ?? this.reminderEnabled,
+  );
+
+  factory Plan.fromJson(Map<String, dynamic> json) {
+    final hasNewSchema =
+        json.containsKey('drugId') || json.containsKey('slots');
+    if (hasNewSchema) {
+      final rawDays =
+          (json['weekdays'] as List<dynamic>?)
+              ?.map((e) => (e as num?)?.toInt())
+              .whereType<int>()
+              .where((d) => d >= 1 && d <= 7)
+              .toSet()
+              .toList() ??
+          <int>[];
+      rawDays.sort();
+      final parsedSlots =
+          (json['slots'] as List<dynamic>?)
+              ?.whereType<Map>()
+              .map(
+                (s) => PlanScheduleSlot.fromJson(Map<String, dynamic>.from(s)),
+              )
+              .toList() ??
+          const <PlanScheduleSlot>[];
+      return Plan(
+        id: json['id']?.toString() ?? '',
+        name: json['name']?.toString() ?? '',
+        description: json['description']?.toString() ?? '',
+        createdAt: json['createdAt']?.toString() ?? '',
+        updatedAt: json['updatedAt']?.toString() ?? '',
+        drugId: json['drugId']?.toString() ?? '',
+        drugName: json['drugName']?.toString() ?? '',
+        route: json['route']?.toString() ?? 'oral',
+        doseUnit: json['doseUnit']?.toString() ?? 'mg',
+        weekdays: rawDays,
+        slots: parsedSlots,
+        reminderEnabled: json['reminderEnabled'] == true,
+      );
+    }
+
+    // Legacy migration from old multi-dose schema (`doses` + `reminder`)
+    final legacyDoses =
+        (json['doses'] as List<dynamic>?)
+            ?.whereType<Map>()
+            .map((d) => Map<String, dynamic>.from(d))
+            .toList() ??
+        const <Map<String, dynamic>>[];
+    final first = legacyDoses.isNotEmpty ? legacyDoses.first : null;
+    final reminderMap = json['reminder'] is Map
+        ? Map<String, dynamic>.from(json['reminder'] as Map)
+        : null;
+    final reminderEnabled = reminderMap?['enabled'] == true;
+    final reminderTime = reminderMap?['time']?.toString() ?? '09:00';
+    final doseAmount = (first?['dose_amount'] as num?)?.toDouble() ?? 0.0;
+    final weekdays = first != null
+        ? const [1, 2, 3, 4, 5, 6, 7]
+        : const <int>[];
+    final slots = first != null && doseAmount > 0
+        ? [
+            for (final wd in weekdays)
+              PlanScheduleSlot(
+                id: 'legacy-$wd',
+                weekday: wd,
+                time: reminderTime,
+                doseAmount: doseAmount,
+              ),
+          ]
+        : const <PlanScheduleSlot>[];
+
+    return Plan(
+      id: json['id']?.toString() ?? '',
+      name: json['name']?.toString() ?? '',
+      description: json['description']?.toString() ?? '',
+      createdAt: json['createdAt']?.toString() ?? '',
+      updatedAt: json['updatedAt']?.toString() ?? '',
+      drugId: first?['drug_id']?.toString() ?? '',
+      drugName: first?['drugName']?.toString() ?? '',
+      route: first?['route']?.toString() ?? 'oral',
+      doseUnit: first?['dose_unit']?.toString() ?? 'mg',
+      weekdays: weekdays,
+      slots: slots,
+      reminderEnabled: reminderEnabled,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'name': name,
+    'description': description,
+    'createdAt': createdAt,
+    'updatedAt': updatedAt,
+    'drugId': drugId,
+    'drugName': drugName,
+    'route': route,
+    'doseUnit': doseUnit,
+    'weekdays': weekdays,
+    'slots': slots.map((s) => s.toJson()).toList(),
+    'reminderEnabled': reminderEnabled,
+  };
+}
