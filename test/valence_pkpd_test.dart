@@ -62,6 +62,8 @@ DdiConfig _fixtureDdiConfig() => DdiConfig.fromJson({
       'zh_tw': '嚴重呼吸抑制風險',
       'en': 'Severe respiratory depression',
       'ja': '重篤な呼吸抑制',
+      'sources': ['FDA Boxed Warning (Benzodiazepines)', 'TripSit Drug Combinations'],
+      'reviewed_at': '2026-12',
     },
     {
       'a': 'lithium',
@@ -71,6 +73,8 @@ DdiConfig _fixtureDdiConfig() => DdiConfig.fromJson({
       'zh_tw': '癲癇與意識喪失極高風險',
       'en': 'High seizure risk',
       'ja': '発作の極めて高いリスク',
+      'sources': ['Nayak et al., Pharmacopsychiatry 2021', 'TripSit Drug Combinations'],
+      'reviewed_at': '2026-12',
     },
     {
       'a': 'antipsychotic',
@@ -80,6 +84,8 @@ DdiConfig _fixtureDdiConfig() => DdiConfig.fromJson({
       'zh_tw': '疊加鎮靜與低血壓風險',
       'en': 'Additive sedation and hypotension',
       'ja': '鎮静と低血圧の相加作用',
+      'sources': ['FDA CNS Depressant Drug Safety Communication', "Stockley's Drug Interactions"],
+      'reviewed_at': '2026-12',
     },
   ],
 }, strict: true);
@@ -223,7 +229,26 @@ void main() {
             {'id': 'b', 'en': 'B'},
           ],
           'interactions': [
-            {'a': 'a', 'b': 'b', 'severity': 'typo_level', 'en': 'Bad'},
+            {
+              'a': 'a',
+              'b': 'b',
+              'severity': 'typo_level',
+              'en': 'Bad',
+              'sources': ['Ref'],
+              'reviewed_at': '2026-12',
+            },
+          ],
+        }, strict: true),
+        throwsFormatException,
+      );
+      expect(
+        () => DdiConfig.fromJson({
+          'classes': [
+            {'id': 'a', 'en': 'A'},
+            {'id': 'b', 'en': 'B'},
+          ],
+          'interactions': [
+            {'a': 'a', 'b': 'b', 'severity': 'danger', 'en': 'No provenance'},
           ],
         }, strict: true),
         throwsFormatException,
@@ -434,6 +459,8 @@ void main() {
       expect(warnings, isNotEmpty);
       expect(warnings.first.severity, DdiSeverity.danger);
       expect(isHighRiskDdi(warnings.first.severity), isTrue);
+      expect(warnings.first.reviewedAt, '2026-12');
+      expect(warnings.first.sources, isNotEmpty);
 
       // Without rules (DdiConfig.empty), zero warnings are fabricated
       expect(

@@ -68,6 +68,8 @@ class DdiInteraction {
     required this.zhTw,
     required this.en,
     required this.ja,
+    this.sources = const [],
+    this.reviewedAt,
   });
 
   final String a;
@@ -77,6 +79,8 @@ class DdiInteraction {
   final String zhTw;
   final String en;
   final String ja;
+  final List<String> sources;
+  final String? reviewedAt;
 
   String get zhSummary => zhCn;
   String get enSummary => en;
@@ -90,6 +94,14 @@ class DdiInteraction {
 
   factory DdiInteraction.fromJson(Map<String, dynamic> json) {
     final zhCn = (json['zh_cn'] ?? json['zh_summary'])?.toString() ?? '';
+    final rawSources = json['sources'];
+    final sources = <String>[
+      if (rawSources is List)
+        for (final item in rawSources)
+          if (item != null && item.toString().trim().isNotEmpty)
+            item.toString().trim(),
+    ];
+    final rawReviewedAt = json['reviewed_at']?.toString().trim();
     return DdiInteraction(
       a: json['a']?.toString() ?? '',
       b: json['b']?.toString() ?? '',
@@ -98,6 +110,10 @@ class DdiInteraction {
       zhTw: json['zh_tw']?.toString() ?? zhCn,
       en: (json['en'] ?? json['en_summary'])?.toString() ?? zhCn,
       ja: json['ja']?.toString() ?? zhCn,
+      sources: List.unmodifiable(sources),
+      reviewedAt: (rawReviewedAt != null && rawReviewedAt.isNotEmpty)
+          ? rawReviewedAt
+          : null,
     );
   }
 }
@@ -117,6 +133,8 @@ class ActiveDdiWarning {
     required this.enSummary,
     required this.jaSummary,
     required this.activeUntilH,
+    this.sources = const [],
+    this.reviewedAt,
   });
 
   final String id;
@@ -132,6 +150,8 @@ class ActiveDdiWarning {
   final String enSummary;
   final String jaSummary;
   final double activeUntilH;
+  final List<String> sources;
+  final String? reviewedAt;
 
   String get zhSummary => zhCnSummary;
 

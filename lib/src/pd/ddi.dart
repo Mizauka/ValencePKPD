@@ -88,6 +88,17 @@ class DdiConfig {
             'DdiConfig interaction references unknown class: "${parsed.a}" + "${parsed.b}"',
           );
         }
+        if (parsed.sources.isEmpty) {
+          throw FormatException(
+            'DdiConfig interaction (${parsed.a} + ${parsed.b}) missing non-empty "sources"',
+          );
+        }
+        final rev = parsed.reviewedAt;
+        if (rev == null || !RegExp(r'^\d{4}-\d{2}(-\d{2})?$').hasMatch(rev)) {
+          throw FormatException(
+            'DdiConfig interaction (${parsed.a} + ${parsed.b}) has missing or invalid "reviewed_at": "$rev"',
+          );
+        }
       }
       interactions.add(parsed);
     }
@@ -284,6 +295,8 @@ ActiveDdiWarning _buildWarning({
     enSummary: hit.en,
     jaSummary: hit.ja,
     activeUntilH: activeUntilH,
+    sources: hit.sources,
+    reviewedAt: hit.reviewedAt,
   );
 }
 
