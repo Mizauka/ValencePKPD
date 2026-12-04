@@ -10,12 +10,16 @@ enum ModelType {
   const ModelType(this.id);
   final String id;
 
-  static ModelType fromId(String? raw) {
+  static ModelType? tryFromId(String? raw) {
+    if (raw == null || raw.isEmpty) return null;
     for (final v in ModelType.values) {
       if (v.id == raw) return v;
     }
-    return ModelType.oneCompartment;
+    return null;
   }
+
+  static ModelType fromId(String? raw) =>
+      tryFromId(raw) ?? ModelType.oneCompartment;
 }
 
 enum DrugSource { hrt, journal, custom }
@@ -177,10 +181,20 @@ class RouteInfo {
   final String route;
   final String unit;
 
-  factory RouteInfo.fromJson(Map<String, dynamic> json) => RouteInfo(
-    route: json['route']?.toString() ?? 'oral',
-    unit: json['unit']?.toString() ?? 'mg',
-  );
+  factory RouteInfo.fromJson(
+    Map<String, dynamic> json, {
+    bool strict = true,
+  }) {
+    final rawRoute = json['route']?.toString().trim() ?? '';
+    if (strict && rawRoute.isEmpty) {
+      throw const FormatException('RouteInfo missing required non-empty "route"');
+    }
+    final rawUnit = json['unit']?.toString().trim() ?? '';
+    return RouteInfo(
+      route: rawRoute.isNotEmpty ? rawRoute : 'oral',
+      unit: rawUnit.isNotEmpty ? rawUnit : 'mg',
+    );
+  }
 
   Map<String, dynamic> toJson() => {'route': route, 'unit': unit};
 }
@@ -277,24 +291,109 @@ class DrugRecord {
     return DrugSource.custom;
   }
 
-  factory DrugRecord.fromRawJson(Map<String, dynamic> raw) {
-    final drugId = raw['drug_id']?.toString() ?? '';
-    final doseUnit = raw['dose_unit']?.toString() ?? 'mg';
-    final rawRoutes = raw['routes'] as List<dynamic>?;
-    final routes = (rawRoutes != null && rawRoutes.isNotEmpty)
-        ? rawRoutes
-              .map(
-                (r) => RouteInfo.fromJson(Map<String, dynamic>.from(r as Map)),
-              )
-              .toList()
-        : [RouteInfo(route: 'oral', unit: doseUnit)];
-    final modelType = ModelType.fromId(raw['model_type']?.toString());
+  /// Parses a raw drug JSON map into a validated [DrugRecord].
+  ///
+  /// When [strict] is `true` (the default), malformed or incomplete records
+  /// fail loudly with a [FormatException] rather than silently coercing unknown
+  /// `model_type`, empty `drug_id`/`name`, missing `routes`, or invalid PK
+  /// parameters into misleading simulations.
+  factory DrugRecord.fromRawJson(
+    Map<String, dynamic> raw, {
+    bool strict = true,
+  }) {
+    final drugId = raw['drug_id']?.toString().trim() ?? '';
+    if (strict && drugId.isEmpty) {
+      throw const FormatException(
+        'DrugRecord missing required non-empty "drug_id"',
+      );
+    }
 
-    final rawParams = raw['parameters'] as Map?;
+    final name = raw['name']?.toString().trim() ?? '';
+    if (strict && name.isEmpty) {
+      throw FormatException(
+        'DrugRecord("$drugId") missing required non-empty "name"',
+      );
+    }
+
+    final rawModelType = raw['model_type']?.toString().trim();
+    final parsedModelType = ModelType.tryFromId(rawModelType);
+    if (strict && parsedModelType == null) {
+      throw FormatException(
+        'DrugRecord("$drugId") has missing or unknown "model_type": "$rawModelType"',
+      );
+    }
+    final modelType = parsedModelType ?? ModelType.oneCompartment;
+
+    final doseUnit = raw['dose_unit']?.toString().trim().isNotEmpty == true
+        ? raw['dose_unit'].toString().trim()
+        : 'mg';
+    final rawRoutes = raw['routes'];
+    if (strict && (rawRoutes is! List || rawRoutes.isEmpty)) {
+      throw FormatException(
+        'DrugRecord("$drugId") missing required non-empty "routes"',
+      );
+    }
+    final routes = (rawRoutes is List && rawRoutes.isNotEmpty)
+        ? rawRoutes.map((r) {
+            if (r is! Map) {
+              throw FormatException(
+                'DrugRecord("$drugId") contains non-map entry in "routes"',
+              );
+            }
+            return RouteInfo.fromJson(
+              Map<String, dynamic>.from(r),
+              strict: strict,
+            );
+          }).toList()
+        : [RouteInfo(route: 'oral', unit: doseUnit)];
+
+    final rawParams = raw['parameters'];
     final params = <String, double>{};
-    rawParams?.forEach((k, v) {
-      if (v is num) params[k.toString()] = v.toDouble();
-    });
+    if (rawParams is Map) {
+      rawParams.forEach((k, v) {
+        if (v is num) {
+          final d = v.toDouble();
+          if (strict && !d.isFinite) {
+            throw FormatException(
+              'DrugRecord("$drugId") parameter "$k" is non-finite ($v)',
+            );
+          }
+          params[k.toString()] = d;
+        }
+      });
+    }
+
+    final trackedOnly =
+        raw['tracked_only'] == true || modelType == ModelType.trackedOnly;
+    if (strict && !trackedOnly) {
+      if (params.isEmpty) {
+        throw FormatException(
+          'DrugRecord("$drugId") missing required "parameters" for model "${modelType.id}"',
+        );
+      }
+      final vd = params['volume_of_distribution'];
+      if (vd != null && vd <= 0) {
+        throw FormatException(
+          'DrugRecord("$drugId") has non-positive volume_of_distribution: $vd',
+        );
+      }
+      final bio = params['bioavailability'];
+      if (bio != null && (bio <= 0 || bio > 1.0)) {
+        throw FormatException(
+          'DrugRecord("$drugId") has out-of-range bioavailability: $bio',
+        );
+      }
+      final ka = params['ka'];
+      if (ka != null && ka <= 0) {
+        throw FormatException('DrugRecord("$drugId") has non-positive ka: $ka');
+      }
+      final hl = params['half_life'];
+      if (hl != null && modelType != ModelType.multiCompartment && hl <= 0) {
+        throw FormatException(
+          'DrugRecord("$drugId") has non-positive half_life: $hl',
+        );
+      }
+    }
 
     Map<String, Map<String, double>>? routeParams;
     if (raw['route_params'] is Map) {
@@ -303,7 +402,15 @@ class DrugRecord {
         if (v is Map) {
           final inner = <String, double>{};
           v.forEach((ik, iv) {
-            if (iv is num) inner[ik.toString()] = iv.toDouble();
+            if (iv is num) {
+              final d = iv.toDouble();
+              if (strict && !d.isFinite) {
+                throw FormatException(
+                  'DrugRecord("$drugId") route_params["$k"]["$ik"] is non-finite ($iv)',
+                );
+              }
+              inner[ik.toString()] = d;
+            }
           });
           routeParams![k.toString().toLowerCase()] = inner;
         }
@@ -324,7 +431,7 @@ class DrugRecord {
 
     return DrugRecord(
       drugId: drugId,
-      name: raw['name']?.toString() ?? '',
+      name: name,
       zhName: raw['zh_name']?.toString(),
       aliases:
           (raw['aliases'] as List<dynamic>?)
@@ -349,8 +456,7 @@ class DrugRecord {
       molecularWeight: (raw['molecular_weight'] as num?)?.toDouble() ?? 0.0,
       depotModel: raw['depot_model'] == true,
       allometricWeight: raw['allometric_weight'] == true,
-      trackedOnly:
-          raw['tracked_only'] == true || modelType == ModelType.trackedOnly,
+      trackedOnly: trackedOnly,
       estimatedPk: raw['estimated_pk'] == true,
       parameters: params,
       routeParams: routeParams,

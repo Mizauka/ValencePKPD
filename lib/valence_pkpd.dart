@@ -10,6 +10,8 @@ export 'src/pk/math.dart';
 export 'src/pk/one_comp.dart';
 export 'src/pk/special.dart';
 export 'src/pk/two_comp.dart';
+export 'src/pk_simulation.dart';
 export 'src/types.dart';
 export 'src/units.dart';
+export 'src/user_data.dart';
 export 'src/uuid.dart';

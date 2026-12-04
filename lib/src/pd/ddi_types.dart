@@ -3,13 +3,17 @@ enum DdiSeverity { danger, unsafe, caution, synergy, lowRisk }
 bool isHighRiskDdi(DdiSeverity severity) =>
     severity == DdiSeverity.danger || severity == DdiSeverity.unsafe;
 
-DdiSeverity parseDdiSeverity(String? raw) => switch (raw) {
+DdiSeverity? tryParseDdiSeverity(String? raw) => switch (raw?.trim()) {
   'danger' => DdiSeverity.danger,
   'unsafe' => DdiSeverity.unsafe,
   'caution' => DdiSeverity.caution,
   'synergy' => DdiSeverity.synergy,
-  _ => DdiSeverity.lowRisk,
+  'low_risk' || 'lowRisk' => DdiSeverity.lowRisk,
+  _ => null,
 };
+
+DdiSeverity parseDdiSeverity(String? raw) =>
+    tryParseDdiSeverity(raw) ?? DdiSeverity.lowRisk;
 
 class DdiClassInfo {
   const DdiClassInfo({

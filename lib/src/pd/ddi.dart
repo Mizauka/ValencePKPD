@@ -1,12 +1,9 @@
 import 'dart:math' as math;
 
 import '../types.dart';
-import 'ddi_rules_data.dart';
 import 'ddi_types.dart';
 import 'effect_curve.dart';
 
-export 'ddi_rules_data.dart'
-    show kDdiClasses, kDdiInteractions, kDefaultJournalOnlyClasses;
 export 'ddi_types.dart';
 export 'dosage_tiers.dart';
 
@@ -21,27 +18,79 @@ class DdiConfig {
   final List<DdiClassInfo> classes;
   final List<DdiInteraction> interactions;
 
-  factory DdiConfig.fromJson(Map<String, dynamic> json) {
+  bool get isEmpty => classes.isEmpty && interactions.isEmpty;
+  bool get isNotEmpty => !isEmpty;
+
+  factory DdiConfig.fromJson(Map<String, dynamic> json, {bool strict = false}) {
     final journalOnly = <String>{
       for (final raw
           in (json['journal_only_classes'] as List<dynamic>? ?? const []))
         raw.toString(),
     };
-    final rawClasses = json['classes'] as List<dynamic>? ?? const [];
-    final classes = [
-      for (final item in rawClasses)
-        if (item is Map)
-          DdiClassInfo.fromJson(
-            Map<String, dynamic>.from(item),
-            journalOnlySet: journalOnly,
-          ),
-    ];
-    final rawInteractions = json['interactions'] as List<dynamic>? ?? const [];
-    final interactions = [
-      for (final item in rawInteractions)
-        if (item is Map)
-          DdiInteraction.fromJson(Map<String, dynamic>.from(item)),
-    ];
+    final rawClasses = json['classes'] as List<dynamic>?;
+    if (strict && (rawClasses == null || rawClasses.isEmpty)) {
+      throw const FormatException(
+        'DdiConfig JSON missing non-empty "classes" list',
+      );
+    }
+    final classes = <DdiClassInfo>[];
+    final seenClassIds = <String>{};
+    for (final item in rawClasses ?? const []) {
+      if (item is! Map) {
+        if (strict) {
+          throw const FormatException('DdiConfig "classes" contains non-map entry');
+        }
+        continue;
+      }
+      final info = DdiClassInfo.fromJson(
+        Map<String, dynamic>.from(item),
+        journalOnlySet: journalOnly,
+      );
+      if (strict && info.id.trim().isEmpty) {
+        throw const FormatException('DdiConfig class entry has empty "id"');
+      }
+      if (strict && !seenClassIds.add(info.id)) {
+        throw FormatException('DdiConfig duplicate class id "${info.id}"');
+      }
+      classes.add(info);
+    }
+
+    final rawInteractions = json['interactions'] as List<dynamic>?;
+    if (strict && (rawInteractions == null || rawInteractions.isEmpty)) {
+      throw const FormatException(
+        'DdiConfig JSON missing non-empty "interactions" list',
+      );
+    }
+    final interactions = <DdiInteraction>[];
+    for (final item in rawInteractions ?? const []) {
+      if (item is! Map) {
+        if (strict) {
+          throw const FormatException(
+            'DdiConfig "interactions" contains non-map entry',
+          );
+        }
+        continue;
+      }
+      final map = Map<String, dynamic>.from(item);
+      if (strict) {
+        final sev = tryParseDdiSeverity(map['severity']?.toString());
+        if (sev == null) {
+          throw FormatException(
+            'DdiConfig interaction (${map['a']} + ${map['b']}) has invalid severity "${map['severity']}"',
+          );
+        }
+      }
+      final parsed = DdiInteraction.fromJson(map);
+      if (strict) {
+        if (!seenClassIds.contains(parsed.a) ||
+            !seenClassIds.contains(parsed.b)) {
+          throw FormatException(
+            'DdiConfig interaction references unknown class: "${parsed.a}" + "${parsed.b}"',
+          );
+        }
+      }
+      interactions.add(parsed);
+    }
     return DdiConfig(
       journalOnlyClasses: journalOnly,
       classes: classes,
@@ -49,10 +98,14 @@ class DdiConfig {
     );
   }
 
-  static const DdiConfig defaultConfig = DdiConfig(
-    journalOnlyClasses: kDefaultJournalOnlyClasses,
-    classes: kDdiClasses,
-    interactions: kDdiInteractions,
+  /// Empty DDI configuration containing zero bundled rules.
+  ///
+  /// DDI datasets are owned exclusively by the external JSON asset package
+  /// (`valence_drug_data_list`) so there is a single source of truth.
+  static const DdiConfig empty = DdiConfig(
+    journalOnlyClasses: {},
+    classes: [],
+    interactions: [],
   );
 
   bool isJournalOnlyClass(String classId) =>
@@ -120,7 +173,7 @@ String? classifyDrugDdiGroup(DrugRecord? drug) {
 DdiInteraction? lookupClassInteraction(
   String a,
   String b, {
-  DdiConfig config = DdiConfig.defaultConfig,
+  DdiConfig config = DdiConfig.empty,
 }) => config.lookupInteraction(a, b);
 
 double _estimatePkHalfLifeH(DrugRecord drug, String route) {
@@ -237,7 +290,7 @@ ActiveDdiWarning _buildWarning({
 List<ActiveDdiWarning> evaluateActiveInteractions(
   List<DoseRecord> doses,
   DrugRecord? Function(String drugId) getDrug, {
-  DdiConfig config = DdiConfig.defaultConfig,
+  DdiConfig config = DdiConfig.empty,
   double? nowH,
 }) {
   final refNowH = nowH ?? (DateTime.now().millisecondsSinceEpoch / 3600000.0);
@@ -300,7 +353,7 @@ List<ActiveDdiWarning> evaluateCandidateInteractions({
   DoseExtras? candidateExtras,
   required List<DoseRecord> existingDoses,
   required DrugRecord? Function(String drugId) getDrug,
-  DdiConfig config = DdiConfig.defaultConfig,
+  DdiConfig config = DdiConfig.empty,
 }) {
   final candidateClass = classifyDrugDdiGroup(candidateDrug);
   if (candidateClass == null || candidateRoute.toLowerCase() == 'patchremove') {
@@ -371,7 +424,7 @@ List<ActiveDdiWarning> evaluateBatchCandidateInteractions({
   candidates,
   required List<DoseRecord> existingDoses,
   required DrugRecord? Function(String drugId) getDrug,
-  DdiConfig config = DdiConfig.defaultConfig,
+  DdiConfig config = DdiConfig.empty,
 }) {
   final syntheticDoses = [
     ...existingDoses,

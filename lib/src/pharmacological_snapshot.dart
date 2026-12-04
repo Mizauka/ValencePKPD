@@ -215,7 +215,7 @@ PharmacologicalSnapshot buildPharmacologicalSnapshotAt({
   required List<SubstanceToleranceState> toleranceStates,
   required List<DoseRecord> allDoses,
   required DrugRecord? Function(String drugId) resolveDrug,
-  DdiConfig ddiConfig = DdiConfig.defaultConfig,
+  DdiConfig ddiConfig = DdiConfig.empty,
   bool applyTolerance = true,
   double weightKg = 60.0,
 }) {
