@@ -2,6 +2,10 @@ MIT License
 
 Copyright (c) 2026 Mizauka / The Valence Project
 
+Portions of the pharmacokinetic models and calibration logic are derived from
+Oyama's HRT Tracker (https://github.com/SmirnovaOyama/Oyama-s-HRT-Tracker):
+Copyright (c) 2025 Joseph Smirnova Oyama
+
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights
