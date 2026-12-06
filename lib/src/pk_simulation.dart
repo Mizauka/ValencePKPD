@@ -206,6 +206,7 @@ SimulationOutput? _simulateGroup({
   var anyLongActing = false;
   var anyUltraLong = false;
   var anyFastRoute = false;
+  var maxHalfLifeH = 0.0;
   var minT = double.infinity;
   var maxT = double.negativeInfinity;
   for (final item in activeItems) {
@@ -222,15 +223,34 @@ SimulationOutput? _simulateGroup({
     } else {
       anyFastRoute = true;
     }
+    final rp = item.drug.routeParams?[route];
+    final hl = rp?['half_life'] ?? item.drug.parameters['half_life'] ?? 0.0;
+    final kClear = rp?['k_clear'] ?? item.drug.parameters['k_clear'] ?? 0.0;
+    final beta = rp?['beta'] ?? item.drug.parameters['beta'] ?? 0.0;
+    final estHalfLife = hl > 0
+        ? hl
+        : (beta > 0
+              ? math.ln2 / beta
+              : (kClear > 0 ? math.ln2 / kClear : 0.0));
+    if (estHalfLife.isFinite && estHalfLife > maxHalfLifeH) {
+      maxHalfLifeH = estHalfLife;
+    }
     final ts = item.dose.timestamp;
     if (ts < minT) minT = ts;
     if (ts > maxT) maxT = ts;
   }
 
   const padBefore = 24.0;
-  final padAfter = anyUltraLong
+  final basePadAfter = anyUltraLong
       ? 24.0 * 30.0
       : (anyLongActing ? 24.0 * 14.0 : 24.0 * 7.0);
+  // Ensure the simulation window extends far enough (~16 half-lives, capped at
+  // 45 days) for exponential clearance to reach effectively zero instead of
+  // truncating mid-tail.
+  final halfLifePad = maxHalfLifeH > 0
+      ? math.min(24.0 * 45.0, maxHalfLifeH * 16.0)
+      : 0.0;
+  final padAfter = math.max(basePadAfter, halfLifePad);
   final startTime = minT - padBefore;
   final endTime = maxT + padAfter;
   final span = math.max(1.0, endTime - startTime);

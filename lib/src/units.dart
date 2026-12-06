@@ -142,13 +142,31 @@ double convertConcentration(
     }
   }
 
-  const candidates = kMassConcentrationUnits;
+  // Exclude ng/dL (and mg/dL / µg/mL) from automatic conversion targets unless
+  // the substance's own native unit is already that unit (e.g. Testosterone in ng/dL).
+  final candidates = <String>[
+    'pg/mL',
+    'ng/mL',
+    'mg/L',
+    if (safeNative == 'ng/dL' ||
+        safeNative == 'mg/dL' ||
+        safeNative == 'µg/mL')
+      safeNative,
+  ];
   if (targetMax != null && targetMax > 0) {
+    final maxAllowedScaled = targetMax * 2.0;
     ({String unit, double factor, double score})? best;
+    ({String unit, double factor, double scaled})? smallestOver;
     for (final u in candidates) {
       final factor = convertConcentration(1, safeNative, u);
       final scaled = peakInNative * factor;
       if (scaled <= 0) continue;
+      if (scaled > maxAllowedScaled) {
+        if (smallestOver == null || scaled < smallestOver.scaled) {
+          smallestOver = (unit: u, factor: factor, scaled: scaled);
+        }
+        continue;
+      }
       final ratio = scaled / targetMax;
       final inRange = ratio >= 0.05 && ratio <= 1.2;
       final dist =
@@ -161,6 +179,9 @@ double convertConcentration(
       }
     }
     if (best != null) return (unit: best.unit, factor: best.factor);
+    if (smallestOver != null) {
+      return (unit: smallestOver.unit, factor: smallestOver.factor);
+    }
   }
 
   for (final u in const ['pg/mL', 'ng/mL', 'mg/L']) {
@@ -180,11 +201,15 @@ double convertConcentration(
 }
 
 String formatConcentration(double value, String nativeUnit) {
+  final fallbackUnit = nativeUnit.isNotEmpty ? nativeUnit : 'mg/L';
   if (!value.isFinite || value <= 0) {
-    return '0 ${nativeUnit.isNotEmpty ? nativeUnit : 'mg/L'}';
+    return '0 $fallbackUnit';
   }
   final picked = autoPickConcentrationUnit(value, nativeUnit);
   final scaled = value * picked.factor;
+  if (!scaled.isFinite || scaled < 0.0005) {
+    return '0 $fallbackUnit';
+  }
   final formatted = scaled >= 100
       ? scaled.toStringAsFixed(1)
       : scaled >= 10

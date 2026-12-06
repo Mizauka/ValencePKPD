@@ -487,5 +487,38 @@ void main() {
       expect(out.first.concentrations.every((v) => v.isFinite && v >= 0), isTrue);
       expect(sw.elapsedMilliseconds, lessThan(200));
     });
+
+    test('interpolateConcentration returns 0 beyond simulation horizon instead of clamping to stale tail', () {
+      const times = [100.0, 110.0, 268.0];
+      const concs = [0.0, 32.8, 0.00238];
+
+      // Strictly before/after simulation bounds must decay to 0.0.
+      expect(interpolateConcentration(times, concs, 50.0), 0.0);
+      expect(interpolateConcentration(times, concs, 268.0), 0.00238);
+      expect(interpolateConcentration(times, concs, 269.0), 0.0);
+      expect(interpolateConcentration(times, concs, 900.0), 0.0);
+    });
+
+    test('autoPickConcentrationUnit excludes ng/dL auto-conversion and guards against exceeding 2x targetMax', () {
+      // DXM 173.2 ng/mL (0.1732 mg/L) against Estradiol 700 pg/mL anchor stays in ng/mL (173.2), never 17320 ng/dL.
+      final dxm = autoPickConcentrationUnit(0.1732, 'mg/L', targetMax: 700);
+      expect(dxm.unit, 'ng/mL');
+      expect(0.1732 * dxm.factor, closeTo(173.2, 1e-6));
+
+      // Alprazolam 32.8 ng/mL against 900 pg/mL anchor stays in ng/mL (32.8), never 3280 ng/dL.
+      final alp = autoPickConcentrationUnit(32.8, 'ng/mL', targetMax: 900);
+      expect(alp.unit, 'ng/mL');
+      expect(32.8 * alp.factor, closeTo(32.8, 1e-6));
+      expect(32.8 * alp.factor, lessThanOrEqualTo(900 * 2.0));
+
+      // Native ng/dL substances (e.g. Testosterone) retain ng/dL cleanly.
+      final testo = autoPickConcentrationUnit(500, 'ng/dL', targetMax: 700);
+      expect(testo.unit, 'ng/dL');
+      expect(500 * testo.factor, closeTo(500, 1e-6));
+
+      // Sub-display dust rounds cleanly to 0 in native unit instead of '0.000 pg/mL'.
+      expect(formatConcentration(1e-10, 'ng/mL'), '0 ng/mL');
+      expect(formatConcentration(0.0, 'ng/mL'), '0 ng/mL');
+    });
   });
 }

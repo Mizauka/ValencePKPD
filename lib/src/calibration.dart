@@ -11,8 +11,9 @@ double? interpolateConcentration(
 ) {
   final n = timeH.length;
   if (n == 0 || conc.length != n) return null;
-  if (target <= timeH.first) return conc.first;
-  if (target >= timeH.last) return conc.last;
+  if (target < timeH.first || target > timeH.last) return 0.0;
+  if (target == timeH.first) return conc.first;
+  if (target == timeH.last) return conc.last;
 
   var low = 0;
   var high = n - 1;
