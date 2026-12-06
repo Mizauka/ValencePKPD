@@ -696,6 +696,13 @@ const Map<String, TherapeuticRange> _kCuratedTherapeuticRanges = {
     highMax: 15000,
     unit: 'ng/mL',
   ),
+  'journal_carbamazepin': TherapeuticRange(
+    lowMax: 4000,
+    midMin: 4000,
+    midMax: 12000,
+    highMax: 15000,
+    unit: 'ng/mL',
+  ),
   // Antipsychotics
   'journal_aripiprazole': TherapeuticRange(
     lowMax: 100,

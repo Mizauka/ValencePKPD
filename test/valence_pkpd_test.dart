@@ -726,5 +726,55 @@ void main() {
         expect(dangerSnap.dangerDoseLoads.first.drugId, 'journal_oxycodone');
       },
     );
+
+    test(
+      'lithium carbonate and psychiatric prescriptions evaluate clinical dosage tiers accurately',
+      () {
+        final liCarb = DrugRecord.fromRawJson({
+          'drug_id': 'journal_lithium_carbonate',
+          'name': 'Lithium carbonate',
+          'zh_name': '碳酸锂',
+          'category': 'Antidepressant',
+          'ddi_class': 'lithium',
+          'pd_mode': 'occupancy',
+          'model_type': 'one_compartment',
+          'group_id': 'lithium_carbonate',
+          'dose_unit': 'mg',
+          'routes': [
+            {'route': 'oral', 'unit': 'mg'},
+          ],
+          'display_unit': 'mg/L',
+          'molecular_weight': 73.89,
+          'depot_model': false,
+          'parameters': {
+            'ka': 0.65,
+            'half_life': 20.0,
+            'volume_of_distribution': 0.8,
+            'bioavailability': 1.0,
+          },
+        });
+        final tiers = getDosageTiers(liCarb, 'oral');
+        expect(tiers, isNotNull);
+        expect(tiers!.estimated, isFalse);
+        expect(tiers.common, 900);
+        expect(tiers.strong, 1500);
+        expect(tiers.danger, 2100);
+
+        // 900 mg maintenance/acute lithium carbonate must be common (2 dots), NOT danger 12.0x
+        final eval900 = evaluateDoseSeverity(900, tiers);
+        expect(eval900.tier, DoseSeverityTier.common);
+        expect(eval900.dots, 2);
+
+        // 1500 mg acute upper limit is strong (3 dots), 2100+ mg triggers danger
+        expect(
+          evaluateDoseSeverity(1500, tiers).tier,
+          DoseSeverityTier.strong,
+        );
+        expect(
+          evaluateDoseSeverity(2100, tiers).tier,
+          DoseSeverityTier.danger,
+        );
+      },
+    );
   });
 }
