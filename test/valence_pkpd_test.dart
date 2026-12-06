@@ -776,5 +776,74 @@ void main() {
         );
       },
     );
+
+    test(
+      'data-driven JSON dosage_tiers (with per-route overrides) and DrugPackageInsert parse cleanly',
+      () {
+        final e2 = DrugRecord.fromRawJson({
+          'drug_id': 'hrt_e2',
+          'name': 'Estradiol',
+          'zh_name': '雌二醇',
+          'category': 'Endocrine',
+          'model_type': 'one_compartment',
+          'group_id': 'e2',
+          'dose_unit': 'mg',
+          'routes': [
+            {'route': 'oral', 'unit': 'mg'},
+            {'route': 'patchApply', 'unit': 'µg/d'},
+          ],
+          'display_unit': 'pg/mL',
+          'molecular_weight': 272.38,
+          'depot_model': false,
+          'parameters': {
+            'ka': 0.32,
+            'half_life': 13.0,
+            'volume_of_distribution': 2.0,
+            'bioavailability': 0.03,
+          },
+          'dosage_tiers': {
+            'unit': 'mg',
+            'light': 1,
+            'common': 2,
+            'strong': 6,
+            'danger': 12,
+            'max_daily': 8,
+            'source': 'FDA DailyMed SPL / Endocrine Society',
+            'routes': {
+              'patchapply': {
+                'unit': 'µg/d',
+                'light': 25,
+                'common': 100,
+                'strong': 200,
+                'danger': 400,
+                'source': 'FDA DailyMed SPL',
+              },
+            },
+          },
+        });
+
+        final oralTiers = getDosageTiers(e2, 'oral')!;
+        expect(oralTiers.unit, 'mg');
+        expect(oralTiers.common, 2);
+        expect(oralTiers.maxDaily, 8);
+        expect(oralTiers.source, 'FDA DailyMed SPL / Endocrine Society');
+
+        final patchTiers = getDosageTiers(e2, 'patchApply')!;
+        expect(patchTiers.unit, 'µg/d');
+        expect(patchTiers.common, 100);
+        expect(patchTiers.danger, 400);
+
+        final insert = DrugPackageInsert.fromJson('hrt_e2', {
+          'source': 'FDA DailyMed SPL',
+          'source_type': 'fda_spl',
+          'source_url': 'https://dailymed.nlm.nih.gov/dailymed/drugInfo.cfm?setid=abc',
+          'indications': 'Estrogen replacement therapy.',
+          'dosage_and_administration': 'Oral 1 to 2 mg daily.',
+        });
+        expect(insert.hasContent, isTrue);
+        expect(insert.sourceType, 'fda_spl');
+        expect(insert.toJson()['indications'], 'Estrogen replacement therapy.');
+      },
+    );
   });
 }

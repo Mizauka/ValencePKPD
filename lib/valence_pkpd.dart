@@ -1,5 +1,6 @@
 export 'src/calibration.dart';
 export 'src/engine.dart';
+export 'src/package_insert.dart';
 export 'src/pd/ddi.dart';
 export 'src/pd/effect_curve.dart';
 export 'src/pd/therapeutic_range.dart';

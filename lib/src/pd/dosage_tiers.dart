@@ -1,25 +1,9 @@
 import '../types.dart';
 import '../units.dart';
 
+export '../types.dart' show DosageTiers;
+
 enum DoseSeverityTier { light, common, strong, danger }
-
-class DosageTiers {
-  const DosageTiers({
-    required this.unit,
-    required this.light,
-    required this.common,
-    required this.strong,
-    required this.danger,
-    this.estimated = false,
-  });
-
-  final String unit;
-  final double light;
-  final double common;
-  final double strong;
-  final double danger;
-  final bool estimated;
-}
 
 class DoseSeverityEvaluation {
   const DoseSeverityEvaluation({
@@ -682,9 +666,51 @@ double _toPrecision3(double v) => double.parse(v.toStringAsPrecision(3));
 
 DosageTiers? getDosageTiers(DrugRecord? drug, [String? route]) {
   if (drug == null) return null;
+  final r = (route ?? '').trim().toLowerCase();
+
+  // 1. Data-driven route-specific dosage_tiers from ValenceDrugDataList SSOT
+  if (r.isNotEmpty && drug.routeDosageTiers != null) {
+    final routeMatch = drug.routeDosageTiers![r];
+    if (routeMatch != null) return routeMatch;
+  }
+
+  // 2. Data-driven drug-level dosage_tiers from ValenceDrugDataList SSOT
+  if (drug.dosageTiers != null) {
+    final dt = drug.dosageTiers!;
+    final shouldScalePsychoactiveRoa =
+        drug.source == DrugSource.journal &&
+        drug.pdMode != PdMode.occupancy &&
+        drug.routeDosageTiers == null;
+    if (shouldScalePsychoactiveRoa) {
+      final scale = r == 'intravenous'
+          ? 0.5
+          : (r == 'insufflated' ||
+                r == 'rectal' ||
+                r == 'smoked' ||
+                r == 'vaporized')
+          ? 0.75
+          : 1.0;
+      if (scale != 1.0) {
+        return DosageTiers(
+          unit: dt.unit,
+          light: _toPrecision3(dt.light * scale),
+          common: _toPrecision3(dt.common * scale),
+          strong: _toPrecision3(dt.strong * scale),
+          danger: _toPrecision3(dt.danger * scale),
+          maxDaily: dt.maxDaily != null
+              ? _toPrecision3(dt.maxDaily! * scale)
+              : null,
+          source: dt.source,
+          estimated: dt.estimated,
+        );
+      }
+    }
+    return dt;
+  }
+
+  // 3. Curated fallback table (for in-memory or custom DrugRecords without JSON tiers)
   final curated = _kCuratedDosageTiers[drug.drugId];
   if (curated != null) {
-    final r = (route ?? '').toLowerCase();
     final scale = r == 'intravenous'
         ? 0.5
         : (r == 'insufflated' ||

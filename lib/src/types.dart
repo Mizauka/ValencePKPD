@@ -232,6 +232,78 @@ enum PdMode {
   }
 }
 
+class DosageTiers {
+  const DosageTiers({
+    required this.unit,
+    required this.light,
+    required this.common,
+    required this.strong,
+    required this.danger,
+    this.maxDaily,
+    this.source,
+    this.estimated = false,
+  });
+
+  final String unit;
+  final double light;
+  final double common;
+  final double strong;
+  final double danger;
+  final double? maxDaily;
+  final String? source;
+  final bool estimated;
+
+  static DosageTiers? tryFromJson(
+    Map<String, dynamic> json, {
+    String fallbackUnit = 'mg',
+  }) {
+    final light = (json['light'] as num?)?.toDouble();
+    final common = (json['common'] as num?)?.toDouble();
+    final strong = (json['strong'] as num?)?.toDouble();
+    final danger = (json['danger'] as num?)?.toDouble();
+    if (light == null ||
+        common == null ||
+        strong == null ||
+        danger == null ||
+        !light.isFinite ||
+        !common.isFinite ||
+        !strong.isFinite ||
+        !danger.isFinite ||
+        light <= 0 ||
+        common < light ||
+        strong < common ||
+        danger <= strong) {
+      return null;
+    }
+    final rawUnit = json['unit']?.toString().trim() ?? '';
+    final maxDaily = (json['max_daily'] as num?)?.toDouble();
+    final rawSource = json['source']?.toString().trim();
+    return DosageTiers(
+      unit: rawUnit.isNotEmpty ? rawUnit : fallbackUnit,
+      light: light,
+      common: common,
+      strong: strong,
+      danger: danger,
+      maxDaily: (maxDaily != null && maxDaily.isFinite && maxDaily > 0)
+          ? maxDaily
+          : null,
+      source: (rawSource != null && rawSource.isNotEmpty) ? rawSource : null,
+      estimated: json['estimated'] == true,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'unit': unit,
+    'light': light,
+    'common': common,
+    'strong': strong,
+    'danger': danger,
+    if (maxDaily != null) 'max_daily': maxDaily,
+    if (source != null && source!.isNotEmpty) 'source': source,
+    if (estimated) 'estimated': true,
+  };
+}
+
 class DrugRecord {
   const DrugRecord({
     required this.drugId,
@@ -257,6 +329,8 @@ class DrugRecord {
     required this.parameters,
     this.routeParams,
     this.durationPhases,
+    this.dosageTiers,
+    this.routeDosageTiers,
     required this.source,
   });
 
@@ -283,6 +357,8 @@ class DrugRecord {
   final Map<String, double> parameters;
   final Map<String, Map<String, double>>? routeParams;
   final Map<String, DurationPhase>? durationPhases;
+  final DosageTiers? dosageTiers;
+  final Map<String, DosageTiers>? routeDosageTiers;
   final DrugSource source;
 
   static DrugSource inferSource(String id) {
@@ -429,6 +505,30 @@ class DrugRecord {
       });
     }
 
+    DosageTiers? dosageTiers;
+    Map<String, DosageTiers>? routeDosageTiers;
+    if (raw['dosage_tiers'] is Map) {
+      final dtMap = Map<String, dynamic>.from(raw['dosage_tiers'] as Map);
+      dosageTiers = DosageTiers.tryFromJson(dtMap, fallbackUnit: doseUnit);
+      if (dtMap['routes'] is Map) {
+        final parsedRoutes = <String, DosageTiers>{};
+        (dtMap['routes'] as Map).forEach((rk, rv) {
+          if (rv is Map) {
+            final rt = DosageTiers.tryFromJson(
+              Map<String, dynamic>.from(rv),
+              fallbackUnit: dosageTiers?.unit ?? doseUnit,
+            );
+            if (rt != null) {
+              parsedRoutes[rk.toString().trim().toLowerCase()] = rt;
+            }
+          }
+        });
+        if (parsedRoutes.isNotEmpty) {
+          routeDosageTiers = parsedRoutes;
+        }
+      }
+    }
+
     return DrugRecord(
       drugId: drugId,
       name: name,
@@ -461,6 +561,8 @@ class DrugRecord {
       parameters: params,
       routeParams: routeParams,
       durationPhases: durationPhases,
+      dosageTiers: dosageTiers,
+      routeDosageTiers: routeDosageTiers,
       source:
           (raw['source'] == 'general' ||
               raw['source'] == 'hrt' ||
@@ -495,6 +597,12 @@ class DrugRecord {
     if (routeParams != null) 'route_params': routeParams,
     if (durationPhases != null)
       'duration_phases': durationPhases!.map((k, v) => MapEntry(k, v.toJson())),
+    if (dosageTiers != null || routeDosageTiers != null)
+      'dosage_tiers': {
+        if (dosageTiers != null) ...dosageTiers!.toJson(),
+        if (routeDosageTiers != null && routeDosageTiers!.isNotEmpty)
+          'routes': routeDosageTiers!.map((k, v) => MapEntry(k, v.toJson())),
+      },
   };
 }
 
