@@ -558,20 +558,20 @@ ToleranceProfile? resolveToleranceProfile(DrugRecord? drug) {
       ),
     );
   }
-  if (ddi == 'alcohol_ghb' || cat == 'depressant') {
+  if (ddi == 'gabapentinoid') {
     return scaleForHalfLife(
       const ToleranceProfile(
-        halfDays: 5.0,
-        zeroDays: 10.5,
-        halfRangeDays: (3, 7),
+        halfDays: 4.0,
+        zeroDays: 10.0,
+        halfRangeDays: (3, 5),
         zeroRangeDays: (7, 14),
         buildSpeed: ToleranceBuildSpeed.fewDays,
-        kDown: 0.036,
-        crossToleranceGroup: 'gabaergics',
+        kDown: 0.045,
+        crossToleranceGroup: 'gabapentinoids',
       ),
     );
   }
-  if (cat == 'antidepressant') {
+  if (ddi == 'sedating_antidepressant' || cat == 'antidepressant') {
     return scaleForHalfLife(
       const ToleranceProfile(
         halfDays: 7.0,
@@ -581,6 +581,19 @@ ToleranceProfile? resolveToleranceProfile(DrugRecord? drug) {
         buildSpeed: ToleranceBuildSpeed.oneWeek,
         kDown: 0.022,
         crossToleranceGroup: 'antidepressants',
+      ),
+    );
+  }
+  if (ddi == 'alcohol' || ddi == 'alcohol_ghb' || cat == 'depressant') {
+    return scaleForHalfLife(
+      const ToleranceProfile(
+        halfDays: 5.0,
+        zeroDays: 10.5,
+        halfRangeDays: (3, 7),
+        zeroRangeDays: (7, 14),
+        buildSpeed: ToleranceBuildSpeed.fewDays,
+        kDown: 0.036,
+        crossToleranceGroup: 'gabaergics',
       ),
     );
   }

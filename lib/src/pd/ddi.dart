@@ -1,7 +1,9 @@
 import 'dart:math' as math;
 
 import '../types.dart';
+import '../units.dart';
 import 'ddi_types.dart';
+import 'dosage_tiers.dart';
 import 'effect_curve.dart';
 
 export 'ddi_types.dart';
@@ -38,7 +40,9 @@ class DdiConfig {
     for (final item in rawClasses ?? const []) {
       if (item is! Map) {
         if (strict) {
-          throw const FormatException('DdiConfig "classes" contains non-map entry');
+          throw const FormatException(
+            'DdiConfig "classes" contains non-map entry',
+          );
         }
         continue;
       }
@@ -154,6 +158,14 @@ class DdiConfig {
   }
 }
 
+/// Drugs excluded from broad category-based DDI fallback (e.g. mild dietary/
+/// everyday agents whose category would otherwise falsely map to high-potency
+/// amphetamine/cocaine stimulant rules).
+const Set<String> _kCategoryFallbackExcludedIds = {
+  'journal_nicotine',
+  'journal_theobromine',
+};
+
 String? classifyDrugDdiGroup(DrugRecord? drug) {
   if (drug == null) return null;
   final configured = drug.ddiClass?.trim();
@@ -168,6 +180,15 @@ String? classifyDrugDdiGroup(DrugRecord? drug) {
   if (idLow.contains('lithium') || nameLow.contains('lithium')) {
     return 'lithium';
   }
+  if (_kCategoryFallbackExcludedIds.contains(idLow) ||
+      nameLow == 'nicotine' ||
+      nameLow == 'theobromine') {
+    return null;
+  }
+  // Note: intentionally NO blanket `'Depressant' => 'alcohol_ghb'` fallback.
+  // Ethanol (`alcohol`), GHB/barbiturates (`alcohol_ghb`), BZDs, mood
+  // stabilizers, gabapentinoids, sedating antidepressants, and antihistamines
+  // have distinct clinical pharmacology and must be classified explicitly.
   return switch (drug.category) {
     'Antipsychotic' => 'antipsychotic',
     'Opioid' => 'opioid',
@@ -176,7 +197,6 @@ String? classifyDrugDdiGroup(DrugRecord? drug) {
     'Empathogen' => 'mdma_empathogen',
     'Psychedelic' => 'psychedelic',
     'Cannabinoid' => 'cannabis',
-    'Depressant' => 'alcohol_ghb',
     _ => null,
   };
 }
@@ -269,35 +289,480 @@ const Map<DdiSeverity, int> _kSeverityRank = {
   DdiSeverity.lowRisk: 0,
 };
 
+/// Relative CNS / respiratory sedation potency per DDI class for quantitative
+/// dose-weighted sedation stacking.
+const Map<String, double> _kClassSedationWeight = {
+  'opioid': 1.00,
+  'alcohol_ghb': 1.00,
+  'alcohol': 0.90,
+  'tramadol': 0.85,
+  'benzodiazepine': 0.85,
+  'dissociative': 0.75,
+  'gabapentinoid': 0.55,
+  'antipsychotic': 0.45,
+  'sedating_antidepressant': 0.45,
+  'sedating_antihistamine': 0.40,
+  'mood_stabilizer_anticonvulsant': 0.30,
+};
+
+const Set<String> _kAggregatableMechanisms = {
+  'cns_sedation',
+  'serotonin_toxicity',
+};
+
+double _sedationWeightOf(String ddiClass) =>
+    _kClassSedationWeight[ddiClass] ?? 0.40;
+
 String _preferredDisplayName(DrugRecord drug) =>
     (drug.zhName?.isNotEmpty == true) ? drug.zhName! : drug.name;
 
-ActiveDdiWarning _buildWarning({
-  required DrugRecord drugA,
-  required DrugRecord drugB,
-  required String classA,
-  required String classB,
-  required DdiInteraction hit,
-  required double activeUntilH,
+class _ActiveDrugDoseContext {
+  const _ActiveDrugDoseContext({
+    required this.drug,
+    required this.ddiClass,
+    required this.endH,
+    required this.doseTier,
+    required this.tierLoad,
+    required this.hasMeasuredDose,
+  });
+
+  final DrugRecord drug;
+  final String ddiClass;
+  final double endH;
+  final DoseSeverityTier? doseTier;
+  final double tierLoad;
+  final bool hasMeasuredDose;
+
+  ActiveDdiParticipant toParticipant() => ActiveDdiParticipant(
+    drugId: drug.drugId,
+    drugName: _preferredDisplayName(drug),
+    ddiClass: ddiClass,
+    doseTier: doseTier,
+    effectiveLoad: tierLoad,
+  );
+}
+
+class _EvaluatedPairHit {
+  const _EvaluatedPairHit({
+    required this.itemA,
+    required this.itemB,
+    required this.rule,
+    required this.adjustedSeverity,
+    required this.overlapEndH,
+    required this.isRoutineDoseDowngraded,
+  });
+
+  final _ActiveDrugDoseContext itemA;
+  final _ActiveDrugDoseContext itemB;
+  final DdiInteraction rule;
+  final DdiSeverity adjustedSeverity;
+  final double overlapEndH;
+  final bool isRoutineDoseDowngraded;
+}
+
+class _LocalizedSummary {
+  const _LocalizedSummary({
+    required this.zhCn,
+    required this.zhTw,
+    required this.en,
+    required this.ja,
+  });
+
+  final String zhCn;
+  final String zhTw;
+  final String en;
+  final String ja;
+}
+
+double _computeContinuousTierLoad(double amountInUnit, DosageTiers tiers) {
+  if (!amountInUnit.isFinite || amountInUnit <= 0) return 0.0;
+  if (amountInUnit < tiers.light && tiers.light > 0) {
+    return 0.15 + 0.35 * (amountInUnit / tiers.light);
+  }
+  if (amountInUnit < tiers.common) {
+    final span = math.max(1e-9, tiers.common - tiers.light);
+    return 0.50 + 0.50 * ((amountInUnit - tiers.light) / span);
+  }
+  if (amountInUnit < tiers.strong) {
+    final span = math.max(1e-9, tiers.strong - tiers.common);
+    return 1.00 + 1.00 * ((amountInUnit - tiers.common) / span);
+  }
+  if (amountInUnit < tiers.danger) {
+    final span = math.max(1e-9, tiers.danger - tiers.strong);
+    return 2.00 + 1.20 * ((amountInUnit - tiers.strong) / span);
+  }
+  final excess = tiers.danger > 0 ? (amountInUnit / tiers.danger - 1.0) : 0.0;
+  return 3.20 + excess.clamp(0.0, 3.0);
+}
+
+({DoseSeverityTier? tier, double tierLoad, bool hasMeasuredDose})
+_evaluateActiveDrugLoad({
+  required DrugRecord drug,
+  required List<DoseRecord> activeDoses,
+  required double evalTimeH,
+  required double weightKg,
 }) {
-  final ids = [drugA.drugId, drugB.drugId]..sort();
+  if (activeDoses.isEmpty) {
+    return (tier: null, tierLoad: 0.0, hasMeasuredDose: false);
+  }
+  final primaryRoute = activeDoses.last.route;
+  final tiers = getDosageTiers(drug, primaryRoute);
+  if (tiers == null) {
+    return (tier: null, tierLoad: 1.0, hasMeasuredDose: false);
+  }
+  final density = drug.parameters['density_g_per_ml'] ?? 1.0;
+  var totalInTierUnit = 0.0;
+
+  for (final d in activeDoses) {
+    if (!d.doseAmount.isFinite || d.doseAmount <= 0) continue;
+    final dt = evalTimeH > d.timestamp ? evalTimeH - d.timestamp : 0.0;
+    final hl = _estimatePkHalfLifeH(drug, d.route).clamp(1.0, 168.0);
+    // Keep 100% weight during the first hour (absorption/peak onset), then
+    // exponential half-life decay bounded to [0.05, 1.0].
+    final decayWeight = dt <= 1.0
+        ? 1.0
+        : math.pow(0.5, (dt - 1.0) / hl).toDouble().clamp(0.05, 1.0);
+    totalInTierUnit += mgToDoseUnit(
+      d.doseAmount * decayWeight,
+      tiers.unit,
+      densityGPerMl: density,
+      weightKg: weightKg,
+    );
+  }
+
+  if (totalInTierUnit <= 0) {
+    return (tier: null, tierLoad: 0.0, hasMeasuredDose: false);
+  }
+  final eval = evaluateDoseSeverity(totalInTierUnit, tiers);
+  final load = _computeContinuousTierLoad(totalInTierUnit, tiers);
+  return (tier: eval.tier, tierLoad: load, hasMeasuredDose: true);
+}
+
+DdiSeverity _maxSeverity(DdiSeverity a, DdiSeverity b) =>
+    _kSeverityRank[a]! >= _kSeverityRank[b]! ? a : b;
+
+({DdiSeverity severity, bool downgraded}) _evaluatePairDoseWeightedSeverity({
+  required DdiInteraction rule,
+  required _ActiveDrugDoseContext a,
+  required _ActiveDrugDoseContext b,
+}) {
+  if (!rule.doseWeighted || !a.hasMeasuredDose || !b.hasMeasuredDose) {
+    return (severity: rule.severity, downgraded: false);
+  }
+
+  final tierA = a.doseTier;
+  final tierB = b.doseTier;
+  final anyDanger =
+      tierA == DoseSeverityTier.danger || tierB == DoseSeverityTier.danger;
+  final strongCount =
+      (tierA == DoseSeverityTier.strong ? 1 : 0) +
+      (tierB == DoseSeverityTier.strong ? 1 : 0);
+  final anyStrong = strongCount > 0;
+  final anyCommon =
+      tierA == DoseSeverityTier.common || tierB == DoseSeverityTier.common;
+  final combinedLoad = a.tierLoad + b.tierLoad;
+  final weightedLoad =
+      a.tierLoad * _sedationWeightOf(a.ddiClass) +
+      b.tierLoad * _sedationWeightOf(b.ddiClass);
+
+  // High-lethality acute respiratory depressant pairs (e.g. opioid + BZD,
+  // BZD + alcohol/GHB, opioid + alcohol/GHB, gabapentinoid + opioid/GHB):
+  // NEVER downgrade below `unsafe`, and hit red `danger` at common/moderate or
+  // strong/overdose levels.
+  if (rule.highLethalityPair) {
+    if (anyDanger || anyStrong) {
+      return (severity: DdiSeverity.danger, downgraded: false);
+    }
+    if (rule.severity == DdiSeverity.danger) {
+      if (anyCommon || combinedLoad >= 1.35) {
+        return (severity: DdiSeverity.danger, downgraded: false);
+      }
+      // Strictly both light doses: downgrade from red danger to orange unsafe.
+      return (severity: DdiSeverity.unsafe, downgraded: true);
+    }
+    // Base severity `unsafe` high-lethality pair (e.g. gabapentinoid + opioid):
+    if (combinedLoad >= 2.2) {
+      return (severity: DdiSeverity.danger, downgraded: false);
+    }
+    return (severity: DdiSeverity.unsafe, downgraded: false);
+  }
+
+  // Routine dose-weighted CNS sedation pairs (e.g. antipsychotic + BZD,
+  // valproate + BZD, trazodone + BZD, antipsychotic + alcohol):
+  if (anyDanger || strongCount >= 2 || weightedLoad >= 3.2) {
+    return (severity: DdiSeverity.danger, downgraded: false);
+  }
+  if (anyStrong || weightedLoad >= 2.1) {
+    return (severity: DdiSeverity.unsafe, downgraded: false);
+  }
+
+  if (rule.severity == DdiSeverity.unsafe) {
+    // Pairs like antipsychotic/anticonvulsant/gabapentinoid + alcohol: keep
+    // `unsafe` unless both doses are strictly sub-common / very light
+    // (weightedLoad < 1.0, e.g. <1 standard drink + low prescription dose).
+    if (anyCommon || weightedLoad >= 1.0) {
+      return (severity: DdiSeverity.unsafe, downgraded: false);
+    }
+    return (severity: DdiSeverity.caution, downgraded: true);
+  }
+
+  return (severity: rule.severity, downgraded: false);
+}
+
+_LocalizedSummary _sedationSummaryForSeverity(
+  DdiSeverity severity, {
+  required bool aggregated,
+}) => switch (severity) {
+  DdiSeverity.danger =>
+    aggregated
+        ? const _LocalizedSummary(
+            zhCn:
+                '高危中枢与呼吸抑制叠加：检测到高危抑制剂组合或大剂量镇静叠加，存在意识丧失、断片、呕吐误吸及致命性呼吸抑制风险，切勿继续叠加并务必留意呼吸与生命体征。',
+            zhTw:
+                '高危中樞與呼吸抑制疊加：偵測到高危抑制劑組合或大劑量鎮靜疊加，存在意識喪失、斷片、嘔吐誤吸及致命性呼吸抑制風險，切勿繼續疊加並務必留意呼吸與生命體徵。',
+            en: 'High-risk CNS & respiratory depression stacking: a high-lethality depressant combination or heavy/overdose sedative load is active, carrying severe risks of unconsciousness, aspiration, and respiratory arrest.',
+            ja: '高危険の中枢・呼吸抑制重複：高危険な抑制薬の組み合わせまたは高用量鎮静の重複が検出されました。意識消失・誤嚥・致死的呼吸抑制の危険が高く、追加摂取を避け呼吸状態を確認してください。',
+          )
+        : const _LocalizedSummary(
+            zhCn:
+                '大剂量镇静叠加预警：检测到超常规/高危剂量叠加，可能引发深度镇静、共济失调、体位性低血压及呼吸抑制风险，切勿继续追加并注意生命体征。',
+            zhTw:
+                '大劑量鎮靜疊加預警：偵測到超常規／高危劑量疊加，可能引發深度鎮靜、共濟失調、體位性低血壓及呼吸抑制風險，切勿繼續追加並注意生命體徵。',
+            en: 'Heavy-dose sedation stacking warning: high/overdose-range doses elevate risks of deep sedation, ataxia, hypotension, and respiratory depression. Do not take additional doses.',
+            ja: '高用量鎮静重複の警告：高用量域での併用により深い鎮静・運動失調・低血圧・呼吸抑制の危険が高まっています。追加服用は避け体調に十分注意してください。',
+          ),
+  DdiSeverity.unsafe =>
+    aggregated
+        ? const _LocalizedSummary(
+            zhCn:
+                '多药中枢镇静负荷较高：当前叠加剂量可能加重深度嗜睡、共济失调、明显体位性低血压及呼吸减慢风险，请勿追加镇静剂或饮酒，并密切留意清醒度与呼吸状态。',
+            zhTw:
+                '多藥中樞鎮靜負荷較高：當前疊加劑量可能加重深度嗜睡、共濟失調、明顯體位性低血壓及呼吸減慢風險，請勿追加鎮靜劑或飲酒，並密切留意清醒度與呼吸狀態。',
+            en: 'Elevated multi-drug CNS sedation load: combined doses heighten risks of heavy drowsiness, ataxia, orthostatic hypotension, and slowed breathing. Avoid alcohol or further sedatives and monitor alertness.',
+            ja: '複数薬による中枢鎮静負荷が高まっています：強い眠気・運動失調・起立性低血圧・呼吸低下のリスクが増すため、飲酒や追加服用を避け意識と呼吸に注意してください。',
+          )
+        : const _LocalizedSummary(
+            zhCn: '较高剂量下的镇静叠加：易加重明显嗜睡、头晕、体位性低血压与反应迟缓，请避免饮酒、驾驶或继续加量。',
+            zhTw: '較高劑量下的鎮靜疊加：易加重明顯嗜睡、頭暈、體位性低血壓與反應遲緩，請避免飲酒、駕駛或繼續加量。',
+            en: 'Elevated-dose additive sedation: increases risk of heavy drowsiness, orthostatic hypotension, and slowed reactions. Avoid alcohol, driving, or further dosing.',
+            ja: '高めの用量による鎮静重複：強い眠気・めまい・起立性低血圧・反応低下が生じやすいため、飲酒・運転・追加服用は避けてください。',
+          ),
+  _ =>
+    aggregated
+        ? const _LocalizedSummary(
+            zhCn:
+                '多药常规剂量下的轻中度镇静叠加：建议留意嗜睡、头晕或起立时体位性低血压，避免饮酒或驾驶；若为医生处方方案，请勿因本提示自行停药。',
+            zhTw:
+                '多藥常規劑量下的輕中度鎮靜疊加：建議留意嗜睡、頭暈或起立時體位性低血壓，避免飲酒或駕駛；若為醫生處方方案，請勿因本提示自行停藥。',
+            en: 'Mild-to-moderate additive sedation across routine doses: watch for drowsiness, dizziness, or orthostatic hypotension, and avoid alcohol or driving. Do not stop prescribed medications abruptly.',
+            ja: '通常用量での軽〜中等度の鎮静重複：眠気・めまい・起立性低血圧に留意し、飲酒や運転を避けてください。処方薬は自己判断で中止しないでください。',
+          )
+        : const _LocalizedSummary(
+            zhCn: '低剂量下的轻度镇静叠加：留意嗜睡、头晕或起立时体位性低血压，避免继续加量或饮酒。',
+            zhTw: '低劑量下的輕度鎮靜疊加：留意嗜睡、頭暈或起立時體位性低血壓，避免繼續加量或飲酒。',
+            en: 'Mild additive sedation at low doses: watch for drowsiness or orthostatic dizziness and avoid escalating doses or adding alcohol.',
+            ja: '低用量での軽度な鎮静重複：眠気やめまい・立ちくらみに留意し、増量や飲酒は避けてください。',
+          ),
+};
+
+const _LocalizedSummary _kAggregatedSerotoninSummary = _LocalizedSummary(
+  zhCn:
+      '多重血清素能药物叠加：当前多种药物共同作用于血清素通路，存在显著的血清素综合征风险（高热、震颤、心悸、出汗或意识改变），高危组合应严格避免。',
+  zhTw:
+      '多重血清素能藥物疊加：當前多種藥物共同作用於血清素通路，存在顯著的血清素症候群風險（高熱、震顫、心悸、出汗或意識改變），高危組合應嚴格避免。',
+  en: 'Multi-agent serotonergic stacking: multiple active drugs elevate serotonin signaling, risking serotonin syndrome (hyperthermia, tremor, tachycardia, diaphoresis, confusion). Avoid contraindicated combinations.',
+  ja: '複数薬によるセロトニン負荷重複：複数の活性物質がセロトニン系に重なり、セロトニン症候群（高熱・振戦・頻脈・発汗・意識変化）の危険が高まっています。禁忌併用は厳に避けてください。',
+);
+
+ActiveDdiWarning _buildSinglePairWarning(_EvaluatedPairHit pair) {
+  final ids = [pair.itemA.drug.drugId, pair.itemB.drug.drugId]..sort();
+  final rule = pair.rule;
+  final severityChanged = pair.adjustedSeverity != rule.severity;
+  final useDynamicSedationCopy =
+      severityChanged && rule.mechanism == 'cns_sedation';
+  final dynamicCopy = useDynamicSedationCopy
+      ? _sedationSummaryForSeverity(pair.adjustedSeverity, aggregated: false)
+      : null;
+
   return ActiveDdiWarning(
     id: ids.join('::'),
-    drugAId: drugA.drugId,
-    drugBId: drugB.drugId,
-    drugAName: _preferredDisplayName(drugA),
-    drugBName: _preferredDisplayName(drugB),
-    classA: classA,
-    classB: classB,
-    severity: hit.severity,
-    zhCnSummary: hit.zhCn,
-    zhTwSummary: hit.zhTw,
-    enSummary: hit.en,
-    jaSummary: hit.ja,
-    activeUntilH: activeUntilH,
-    sources: hit.sources,
-    reviewedAt: hit.reviewedAt,
+    drugAId: pair.itemA.drug.drugId,
+    drugBId: pair.itemB.drug.drugId,
+    drugAName: _preferredDisplayName(pair.itemA.drug),
+    drugBName: _preferredDisplayName(pair.itemB.drug),
+    classA: pair.itemA.ddiClass,
+    classB: pair.itemB.ddiClass,
+    severity: pair.adjustedSeverity,
+    zhCnSummary: dynamicCopy?.zhCn ?? rule.zhCn,
+    zhTwSummary: dynamicCopy?.zhTw ?? rule.zhTw,
+    enSummary: dynamicCopy?.en ?? rule.en,
+    jaSummary: dynamicCopy?.ja ?? rule.ja,
+    activeUntilH: pair.overlapEndH,
+    sources: rule.sources,
+    reviewedAt: rule.reviewedAt,
+    mechanism: rule.mechanism,
+    participants: List.unmodifiable([
+      pair.itemA.toParticipant(),
+      pair.itemB.toParticipant(),
+    ]),
+    pairCount: 1,
+    isDoseWeighted: rule.doseWeighted,
+    isRoutineDoseDowngraded: pair.isRoutineDoseDowngraded,
   );
+}
+
+List<ActiveDdiWarning> _aggregateEvaluatedPairs(
+  List<_EvaluatedPairHit> pairs, {
+  String? leadDrugId,
+}) {
+  if (pairs.isEmpty) return const [];
+
+  final byMechanism = <String, List<_EvaluatedPairHit>>{};
+  final passthrough = <_EvaluatedPairHit>[];
+
+  for (final p in pairs) {
+    final mech = p.rule.mechanism;
+    if (mech != null && _kAggregatableMechanisms.contains(mech)) {
+      byMechanism.putIfAbsent(mech, () => []).add(p);
+    } else {
+      passthrough.add(p);
+    }
+  }
+
+  final out = <ActiveDdiWarning>[
+    for (final p in passthrough) _buildSinglePairWarning(p),
+  ];
+
+  for (final entry in byMechanism.entries) {
+    final mech = entry.key;
+    final group = entry.value;
+    if (group.length == 1) {
+      out.add(_buildSinglePairWarning(group.first));
+      continue;
+    }
+
+    // Collect distinct active participants across all pairs in this cluster.
+    final ctxById = <String, _ActiveDrugDoseContext>{};
+    var maxOverlapEndH = group.first.overlapEndH;
+    var highestPairSeverity = group.first.adjustedSeverity;
+    var anyDoseWeighted = false;
+    var anyDowngraded = false;
+    final mergedSources = <String>[];
+    final seenSources = <String>{};
+    String? latestReviewedAt;
+
+    for (final p in group) {
+      ctxById[p.itemA.drug.drugId] = p.itemA;
+      ctxById[p.itemB.drug.drugId] = p.itemB;
+      if (p.overlapEndH > maxOverlapEndH) {
+        maxOverlapEndH = p.overlapEndH;
+      }
+      highestPairSeverity = _maxSeverity(
+        highestPairSeverity,
+        p.adjustedSeverity,
+      );
+      if (p.rule.doseWeighted) anyDoseWeighted = true;
+      if (p.isRoutineDoseDowngraded) anyDowngraded = true;
+      for (final s in p.rule.sources) {
+        if (seenSources.add(s)) mergedSources.add(s);
+      }
+      final rev = p.rule.reviewedAt;
+      if (rev != null &&
+          (latestReviewedAt == null || rev.compareTo(latestReviewedAt) > 0)) {
+        latestReviewedAt = rev;
+      }
+    }
+
+    // Sort participants: keep leadDrugId first when evaluating a candidate
+    // addition, otherwise order by potency weight & effective dose load desc.
+    final sortedContexts = ctxById.values.toList()
+      ..sort((a, b) {
+        if (leadDrugId != null) {
+          if (a.drug.drugId == leadDrugId && b.drug.drugId != leadDrugId) {
+            return -1;
+          }
+          if (b.drug.drugId == leadDrugId && a.drug.drugId != leadDrugId) {
+            return 1;
+          }
+        }
+        final scoreA = a.tierLoad * _sedationWeightOf(a.ddiClass);
+        final scoreB = b.tierLoad * _sedationWeightOf(b.ddiClass);
+        final cmp = scoreB.compareTo(scoreA);
+        if (cmp != 0) return cmp;
+        return a.drug.drugId.compareTo(b.drug.drugId);
+      });
+
+    var clusterSeverity = highestPairSeverity;
+
+    // Quantitative cluster-level escalation for multi-drug CNS sedation
+    if (mech == 'cns_sedation' && anyDoseWeighted) {
+      var anyDangerTier = false;
+      var strongCount = 0;
+      var weightedTotalLoad = 0.0;
+      var measuredCount = 0;
+
+      for (final ctx in sortedContexts) {
+        if (!ctx.hasMeasuredDose) continue;
+        measuredCount++;
+        if (ctx.doseTier == DoseSeverityTier.danger) anyDangerTier = true;
+        if (ctx.doseTier == DoseSeverityTier.strong) strongCount++;
+        weightedTotalLoad += ctx.tierLoad * _sedationWeightOf(ctx.ddiClass);
+      }
+
+      if (measuredCount >= 2) {
+        if (anyDangerTier || strongCount >= 2 || weightedTotalLoad >= 4.2) {
+          clusterSeverity = _maxSeverity(clusterSeverity, DdiSeverity.danger);
+        } else if (strongCount >= 1 || weightedTotalLoad >= 2.6) {
+          clusterSeverity = _maxSeverity(clusterSeverity, DdiSeverity.unsafe);
+        }
+      }
+    }
+
+    final summary = mech == 'cns_sedation'
+        ? _sedationSummaryForSeverity(clusterSeverity, aggregated: true)
+        : _kAggregatedSerotoninSummary;
+
+    final sortedIds = ctxById.keys.toList()..sort();
+    final first = sortedContexts[0];
+    final second = sortedContexts[1];
+
+    out.add(
+      ActiveDdiWarning(
+        id: 'agg:$mech:${sortedIds.join('+')}',
+        drugAId: first.drug.drugId,
+        drugBId: second.drug.drugId,
+        drugAName: _preferredDisplayName(first.drug),
+        drugBName: _preferredDisplayName(second.drug),
+        classA: first.ddiClass,
+        classB: second.ddiClass,
+        severity: clusterSeverity,
+        zhCnSummary: summary.zhCn,
+        zhTwSummary: summary.zhTw,
+        enSummary: summary.en,
+        jaSummary: summary.ja,
+        activeUntilH: maxOverlapEndH,
+        sources: List.unmodifiable(mergedSources),
+        reviewedAt: latestReviewedAt,
+        mechanism: mech,
+        participants: List.unmodifiable([
+          for (final ctx in sortedContexts) ctx.toParticipant(),
+        ]),
+        pairCount: group.length,
+        isDoseWeighted: anyDoseWeighted,
+        isRoutineDoseDowngraded:
+            anyDowngraded && clusterSeverity == DdiSeverity.caution,
+      ),
+    );
+  }
+
+  out.sort((a, b) {
+    final rankCmp = _kSeverityRank[b.severity]!.compareTo(
+      _kSeverityRank[a.severity]!,
+    );
+    if (rankCmp != 0) return rankCmp;
+    return b.participants.length.compareTo(a.participants.length);
+  });
+  return out;
 }
 
 List<ActiveDdiWarning> evaluateActiveInteractions(
@@ -305,10 +770,13 @@ List<ActiveDdiWarning> evaluateActiveInteractions(
   DrugRecord? Function(String drugId) getDrug, {
   DdiConfig config = DdiConfig.empty,
   double? nowH,
+  double weightKg = 60.0,
 }) {
   final refNowH = nowH ?? (DateTime.now().millisecondsSinceEpoch / 3600000.0);
-  final activeDrugMap =
-      <String, ({DrugRecord drug, String ddiClass, double endH})>{};
+  final activeDosesByDrug = <String, List<DoseRecord>>{};
+  final endHByDrug = <String, double>{};
+  final drugById = <String, DrugRecord>{};
+  final classById = <String, String>{};
 
   for (final d in doses) {
     final drug = getDrug(d.drugId);
@@ -319,54 +787,79 @@ List<ActiveDdiWarning> evaluateActiveInteractions(
     final endH = resolveDoseActiveEndH(drug, d, allDoses: doses);
     if (refNowH > endH) continue;
 
-    final prev = activeDrugMap[d.drugId];
-    if (prev == null || endH > prev.endH) {
-      activeDrugMap[d.drugId] = (drug: drug, ddiClass: ddiClass, endH: endH);
+    drugById[d.drugId] = drug;
+    classById[d.drugId] = ddiClass;
+    activeDosesByDrug.putIfAbsent(d.drugId, () => []).add(d);
+    final prevEnd = endHByDrug[d.drugId];
+    if (prevEnd == null || endH > prevEnd) {
+      endHByDrug[d.drugId] = endH;
     }
   }
 
-  final list = activeDrugMap.values.toList();
-  final warnings = <ActiveDdiWarning>[];
+  final contexts = <_ActiveDrugDoseContext>[];
+  for (final entry in activeDosesByDrug.entries) {
+    final drug = drugById[entry.key]!;
+    final load = _evaluateActiveDrugLoad(
+      drug: drug,
+      activeDoses: entry.value,
+      evalTimeH: refNowH,
+      weightKg: weightKg,
+    );
+    contexts.add(
+      _ActiveDrugDoseContext(
+        drug: drug,
+        ddiClass: classById[entry.key]!,
+        endH: endHByDrug[entry.key]!,
+        doseTier: load.tier,
+        tierLoad: load.tierLoad,
+        hasMeasuredDose: load.hasMeasuredDose,
+      ),
+    );
+  }
+
+  final pairHits = <_EvaluatedPairHit>[];
   final seenPairs = <String>{};
 
-  for (var i = 0; i < list.length; i++) {
-    for (var j = i + 1; j < list.length; j++) {
-      final itemA = list[i];
-      final itemB = list[j];
-      final hit = config.lookupInteraction(itemA.ddiClass, itemB.ddiClass);
-      if (hit == null || hit.severity == DdiSeverity.lowRisk) continue;
+  for (var i = 0; i < contexts.length; i++) {
+    for (var j = i + 1; j < contexts.length; j++) {
+      final itemA = contexts[i];
+      final itemB = contexts[j];
+      final rule = config.lookupInteraction(itemA.ddiClass, itemB.ddiClass);
+      if (rule == null || rule.severity == DdiSeverity.lowRisk) continue;
       final ids = [itemA.drug.drugId, itemB.drug.drugId]..sort();
       final pairKey = ids.join('::');
       if (!seenPairs.add(pairKey)) continue;
-      warnings.add(
-        _buildWarning(
-          drugA: itemA.drug,
-          drugB: itemB.drug,
-          classA: itemA.ddiClass,
-          classB: itemB.ddiClass,
-          hit: hit,
-          activeUntilH: math.min(itemA.endH, itemB.endH),
+      final evaluated = _evaluatePairDoseWeightedSeverity(
+        rule: rule,
+        a: itemA,
+        b: itemB,
+      );
+      pairHits.add(
+        _EvaluatedPairHit(
+          itemA: itemA,
+          itemB: itemB,
+          rule: rule,
+          adjustedSeverity: evaluated.severity,
+          overlapEndH: math.min(itemA.endH, itemB.endH),
+          isRoutineDoseDowngraded: evaluated.downgraded,
         ),
       );
     }
   }
 
-  warnings.sort(
-    (a, b) =>
-        _kSeverityRank[b.severity]!.compareTo(_kSeverityRank[a.severity]!),
-  );
-  return warnings;
+  return _aggregateEvaluatedPairs(pairHits);
 }
 
 List<ActiveDdiWarning> evaluateCandidateInteractions({
   required DrugRecord candidateDrug,
   required double candidateTimeH,
   required String candidateRoute,
-  double candidateDoseMg = 1.0,
+  double candidateDoseMg = 0.0,
   DoseExtras? candidateExtras,
   required List<DoseRecord> existingDoses,
   required DrugRecord? Function(String drugId) getDrug,
   DdiConfig config = DdiConfig.empty,
+  double weightKg = 60.0,
 }) {
   final candidateClass = classifyDrugDdiGroup(candidateDrug);
   if (candidateClass == null || candidateRoute.toLowerCase() == 'patchremove') {
@@ -376,7 +869,7 @@ List<ActiveDdiWarning> evaluateCandidateInteractions({
   final probeDose = DoseRecord(
     doseId: '_candidate_',
     drugId: candidateDrug.drugId,
-    doseAmount: candidateDoseMg > 0 ? candidateDoseMg : 1.0,
+    doseAmount: candidateDoseMg > 0 ? candidateDoseMg : 0.0,
     timestamp: candidateTimeH,
     route: candidateRoute,
     extras: candidateExtras,
@@ -387,8 +880,37 @@ List<ActiveDdiWarning> evaluateCandidateInteractions({
     allDoses: existingDoses,
   );
 
-  final activeOtherMap =
-      <String, ({DrugRecord drug, String ddiClass, double overlapEndH})>{};
+  // Include any already-active prior doses of the same candidate drug so
+  // repeated redosing accumulates into the candidate's active dose load.
+  final candidateActiveDoses = <DoseRecord>[
+    for (final d in existingDoses)
+      if (d.drugId == candidateDrug.drugId &&
+          d.timestamp <= candidateTimeH &&
+          candidateTimeH <=
+              resolveDoseActiveEndH(candidateDrug, d, allDoses: existingDoses))
+        d,
+    probeDose,
+  ];
+  final candidateLoad = _evaluateActiveDrugLoad(
+    drug: candidateDrug,
+    activeDoses: candidateActiveDoses,
+    evalTimeH: candidateTimeH,
+    weightKg: weightKg,
+  );
+  final candidateCtx = _ActiveDrugDoseContext(
+    drug: candidateDrug,
+    ddiClass: candidateClass,
+    endH: candidateEndH,
+    doseTier: candidateLoad.tier,
+    tierLoad: candidateLoad.tierLoad,
+    hasMeasuredDose: candidateLoad.hasMeasuredDose,
+  );
+
+  final otherDosesByDrug = <String, List<DoseRecord>>{};
+  final otherOverlapEndByDrug = <String, double>{};
+  final otherDrugById = <String, DrugRecord>{};
+  final otherClassById = <String, String>{};
+
   for (final d in existingDoses) {
     if (d.drugId == candidateDrug.drugId) continue;
     final other = getDrug(d.drugId);
@@ -398,38 +920,55 @@ List<ActiveDdiWarning> evaluateCandidateInteractions({
     final otherEndH = resolveDoseActiveEndH(other, d, allDoses: existingDoses);
     if (candidateTimeH <= otherEndH && d.timestamp <= candidateEndH) {
       final overlapEnd = math.min(candidateEndH, otherEndH);
-      final prev = activeOtherMap[d.drugId];
-      if (prev == null || overlapEnd > prev.overlapEndH) {
-        activeOtherMap[d.drugId] = (
-          drug: other,
-          ddiClass: otherClass,
-          overlapEndH: overlapEnd,
-        );
+      otherDrugById[d.drugId] = other;
+      otherClassById[d.drugId] = otherClass;
+      otherDosesByDrug.putIfAbsent(d.drugId, () => []).add(d);
+      final prevEnd = otherOverlapEndByDrug[d.drugId];
+      if (prevEnd == null || overlapEnd > prevEnd) {
+        otherOverlapEndByDrug[d.drugId] = overlapEnd;
       }
     }
   }
 
-  final warnings = <ActiveDdiWarning>[];
-  for (final item in activeOtherMap.values) {
-    final hit = config.lookupInteraction(candidateClass, item.ddiClass);
-    if (hit == null || hit.severity == DdiSeverity.lowRisk) continue;
-    warnings.add(
-      _buildWarning(
-        drugA: candidateDrug,
-        drugB: item.drug,
-        classA: candidateClass,
-        classB: item.ddiClass,
-        hit: hit,
-        activeUntilH: item.overlapEndH,
+  final pairHits = <_EvaluatedPairHit>[];
+  for (final entry in otherDosesByDrug.entries) {
+    final other = otherDrugById[entry.key]!;
+    final otherClass = otherClassById[entry.key]!;
+    final rule = config.lookupInteraction(candidateClass, otherClass);
+    if (rule == null || rule.severity == DdiSeverity.lowRisk) continue;
+
+    final otherLoad = _evaluateActiveDrugLoad(
+      drug: other,
+      activeDoses: entry.value,
+      evalTimeH: candidateTimeH,
+      weightKg: weightKg,
+    );
+    final otherCtx = _ActiveDrugDoseContext(
+      drug: other,
+      ddiClass: otherClass,
+      endH: otherOverlapEndByDrug[entry.key]!,
+      doseTier: otherLoad.tier,
+      tierLoad: otherLoad.tierLoad,
+      hasMeasuredDose: otherLoad.hasMeasuredDose,
+    );
+    final evaluated = _evaluatePairDoseWeightedSeverity(
+      rule: rule,
+      a: candidateCtx,
+      b: otherCtx,
+    );
+    pairHits.add(
+      _EvaluatedPairHit(
+        itemA: candidateCtx,
+        itemB: otherCtx,
+        rule: rule,
+        adjustedSeverity: evaluated.severity,
+        overlapEndH: otherOverlapEndByDrug[entry.key]!,
+        isRoutineDoseDowngraded: evaluated.downgraded,
       ),
     );
   }
 
-  warnings.sort(
-    (a, b) =>
-        _kSeverityRank[b.severity]!.compareTo(_kSeverityRank[a.severity]!),
-  );
-  return warnings;
+  return _aggregateEvaluatedPairs(pairHits, leadDrugId: candidateDrug.drugId);
 }
 
 List<ActiveDdiWarning> evaluateBatchCandidateInteractions({
@@ -438,42 +977,136 @@ List<ActiveDdiWarning> evaluateBatchCandidateInteractions({
   required List<DoseRecord> existingDoses,
   required DrugRecord? Function(String drugId) getDrug,
   DdiConfig config = DdiConfig.empty,
+  double weightKg = 60.0,
 }) {
+  if (candidates.isEmpty) return const [];
+
   final syntheticDoses = [
     ...existingDoses,
     for (var i = 0; i < candidates.length; i++)
       DoseRecord(
         doseId: '_batch_$i',
         drugId: candidates[i].drug.drugId,
-        doseAmount: candidates[i].doseMg > 0 ? candidates[i].doseMg : 1.0,
+        doseAmount: candidates[i].doseMg > 0 ? candidates[i].doseMg : 0.0,
         timestamp: candidates[i].timeH,
         route: candidates[i].route,
       ),
   ];
 
-  final warnings = <ActiveDdiWarning>[];
+  // Collect all unique overlapping pairs involving at least one candidate,
+  // then aggregate once across the whole batch so a multi-drug regimen never
+  // emits duplicate overlapping cluster cards.
+  final pairHits = <_EvaluatedPairHit>[];
   final seenPairs = <String>{};
 
   for (final cand in candidates) {
-    final hits = evaluateCandidateInteractions(
-      candidateDrug: cand.drug,
-      candidateTimeH: cand.timeH,
-      candidateRoute: cand.route,
-      candidateDoseMg: cand.doseMg,
-      existingDoses: syntheticDoses,
-      getDrug: getDrug,
-      config: config,
+    final candClass = classifyDrugDdiGroup(cand.drug);
+    if (candClass == null || cand.route.toLowerCase() == 'patchremove') {
+      continue;
+    }
+    final probeDose = DoseRecord(
+      doseId: '_cand_probe_',
+      drugId: cand.drug.drugId,
+      doseAmount: cand.doseMg > 0 ? cand.doseMg : 0.0,
+      timestamp: cand.timeH,
+      route: cand.route,
     );
-    for (final w in hits) {
-      if (seenPairs.add(w.id)) {
-        warnings.add(w);
+    final candEndH = resolveDoseActiveEndH(
+      cand.drug,
+      probeDose,
+      allDoses: syntheticDoses,
+    );
+    final candActive = [
+      for (final d in syntheticDoses)
+        if (d.drugId == cand.drug.drugId &&
+            d.timestamp <= cand.timeH &&
+            cand.timeH <=
+                resolveDoseActiveEndH(cand.drug, d, allDoses: syntheticDoses))
+          d,
+    ];
+    final candLoad = _evaluateActiveDrugLoad(
+      drug: cand.drug,
+      activeDoses: candActive.isEmpty ? [probeDose] : candActive,
+      evalTimeH: cand.timeH,
+      weightKg: weightKg,
+    );
+    final candCtx = _ActiveDrugDoseContext(
+      drug: cand.drug,
+      ddiClass: candClass,
+      endH: candEndH,
+      doseTier: candLoad.tier,
+      tierLoad: candLoad.tierLoad,
+      hasMeasuredDose: candLoad.hasMeasuredDose,
+    );
+
+    final otherDosesByDrug = <String, List<DoseRecord>>{};
+    final otherOverlapByDrug = <String, double>{};
+    final otherDrugById = <String, DrugRecord>{};
+    final otherClassById = <String, String>{};
+
+    for (final d in syntheticDoses) {
+      if (d.drugId == cand.drug.drugId) continue;
+      final other = getDrug(d.drugId);
+      if (other == null) continue;
+      final otherClass = classifyDrugDdiGroup(other);
+      if (otherClass == null) continue;
+      final otherEndH = resolveDoseActiveEndH(
+        other,
+        d,
+        allDoses: syntheticDoses,
+      );
+      if (cand.timeH <= otherEndH && d.timestamp <= candEndH) {
+        final overlapEnd = math.min(candEndH, otherEndH);
+        otherDrugById[d.drugId] = other;
+        otherClassById[d.drugId] = otherClass;
+        otherDosesByDrug.putIfAbsent(d.drugId, () => []).add(d);
+        final prevEnd = otherOverlapByDrug[d.drugId];
+        if (prevEnd == null || overlapEnd > prevEnd) {
+          otherOverlapByDrug[d.drugId] = overlapEnd;
+        }
       }
+    }
+
+    for (final entry in otherDosesByDrug.entries) {
+      final other = otherDrugById[entry.key]!;
+      final otherClass = otherClassById[entry.key]!;
+      final rule = config.lookupInteraction(candClass, otherClass);
+      if (rule == null || rule.severity == DdiSeverity.lowRisk) continue;
+      final ids = [cand.drug.drugId, other.drugId]..sort();
+      final pairKey = ids.join('::');
+      if (!seenPairs.add(pairKey)) continue;
+
+      final otherLoad = _evaluateActiveDrugLoad(
+        drug: other,
+        activeDoses: entry.value,
+        evalTimeH: cand.timeH,
+        weightKg: weightKg,
+      );
+      final otherCtx = _ActiveDrugDoseContext(
+        drug: other,
+        ddiClass: otherClass,
+        endH: otherOverlapByDrug[entry.key]!,
+        doseTier: otherLoad.tier,
+        tierLoad: otherLoad.tierLoad,
+        hasMeasuredDose: otherLoad.hasMeasuredDose,
+      );
+      final evaluated = _evaluatePairDoseWeightedSeverity(
+        rule: rule,
+        a: candCtx,
+        b: otherCtx,
+      );
+      pairHits.add(
+        _EvaluatedPairHit(
+          itemA: candCtx,
+          itemB: otherCtx,
+          rule: rule,
+          adjustedSeverity: evaluated.severity,
+          overlapEndH: otherOverlapByDrug[entry.key]!,
+          isRoutineDoseDowngraded: evaluated.downgraded,
+        ),
+      );
     }
   }
 
-  warnings.sort(
-    (a, b) =>
-        _kSeverityRank[b.severity]!.compareTo(_kSeverityRank[a.severity]!),
-  );
-  return warnings;
+  return _aggregateEvaluatedPairs(pairHits);
 }

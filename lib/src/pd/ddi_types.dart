@@ -1,3 +1,5 @@
+import 'dosage_tiers.dart';
+
 enum DdiSeverity { danger, unsafe, caution, synergy, lowRisk }
 
 bool isHighRiskDdi(DdiSeverity severity) =>
@@ -70,6 +72,9 @@ class DdiInteraction {
     required this.ja,
     this.sources = const [],
     this.reviewedAt,
+    this.mechanism,
+    this.doseWeighted = false,
+    this.highLethalityPair = false,
   });
 
   final String a;
@@ -81,6 +86,21 @@ class DdiInteraction {
   final String ja;
   final List<String> sources;
   final String? reviewedAt;
+
+  /// Canonical clinical mechanism key (e.g. `cns_sedation`, `serotonin_toxicity`,
+  /// `seizure_threshold`, `cardiovascular_stimulant`, `lithium_toxicity`,
+  /// `metabolic_hepatic`, `psychedelic_modulation`, `other`).
+  final String? mechanism;
+
+  /// Whether clinical severity scales quantitatively with active dose load
+  /// (e.g. CNS sedation stacking) versus an absolute mechanistic contraindication
+  /// (e.g. SSRI + MAOI, DXM + SSRI, Lithium + Psychedelic).
+  final bool doseWeighted;
+
+  /// True for acute high-lethality depressant combinations (e.g. opioid + BZD,
+  /// opioid/BZD + alcohol/GHB) that must never downgrade below [DdiSeverity.unsafe]
+  /// even at light doses and hit [DdiSeverity.danger] at moderate/common doses.
+  final bool highLethalityPair;
 
   String get zhSummary => zhCn;
   String get enSummary => en;
@@ -102,6 +122,7 @@ class DdiInteraction {
             item.toString().trim(),
     ];
     final rawReviewedAt = json['reviewed_at']?.toString().trim();
+    final rawMechanism = json['mechanism']?.toString().trim();
     return DdiInteraction(
       a: json['a']?.toString() ?? '',
       b: json['b']?.toString() ?? '',
@@ -114,8 +135,33 @@ class DdiInteraction {
       reviewedAt: (rawReviewedAt != null && rawReviewedAt.isNotEmpty)
           ? rawReviewedAt
           : null,
+      mechanism: (rawMechanism != null && rawMechanism.isNotEmpty)
+          ? rawMechanism
+          : null,
+      doseWeighted: json['dose_weighted'] == true,
+      highLethalityPair: json['high_lethality_pair'] == true,
     );
   }
+}
+
+/// One active drug participating in a pairwise or multi-drug aggregated DDI alert.
+class ActiveDdiParticipant {
+  const ActiveDdiParticipant({
+    required this.drugId,
+    required this.drugName,
+    required this.ddiClass,
+    this.doseTier,
+    this.effectiveLoad = 0.0,
+  });
+
+  final String drugId;
+  final String drugName;
+  final String ddiClass;
+  final DoseSeverityTier? doseTier;
+
+  /// Continuous dose-normalized load relative to calibrated dosage tiers
+  /// (~0.2..0.5 sub-light/light, ~1.0 common, ~2.0 strong, >=3.2 danger).
+  final double effectiveLoad;
 }
 
 class ActiveDdiWarning {
@@ -135,6 +181,11 @@ class ActiveDdiWarning {
     required this.activeUntilH,
     this.sources = const [],
     this.reviewedAt,
+    this.mechanism,
+    this.participants = const [],
+    this.pairCount = 1,
+    this.isDoseWeighted = false,
+    this.isRoutineDoseDowngraded = false,
   });
 
   final String id;
@@ -152,6 +203,17 @@ class ActiveDdiWarning {
   final double activeUntilH;
   final List<String> sources;
   final String? reviewedAt;
+  final String? mechanism;
+  final List<ActiveDdiParticipant> participants;
+  final int pairCount;
+  final bool isDoseWeighted;
+  final bool isRoutineDoseDowngraded;
+
+  bool get isAggregated => participants.length > 2 || pairCount > 1;
+
+  Set<String> get involvedClasses => participants.isNotEmpty
+      ? {for (final p in participants) p.ddiClass}
+      : {classA, classB};
 
   String get zhSummary => zhCnSummary;
 

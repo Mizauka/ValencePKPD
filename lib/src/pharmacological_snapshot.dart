@@ -316,6 +316,7 @@ PharmacologicalSnapshot buildPharmacologicalSnapshotAt({
     resolveDrug,
     config: ddiConfig,
     nowH: epochH,
+    weightKg: weightKg,
   );
 
   final recent24h = [
