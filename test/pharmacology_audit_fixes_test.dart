@@ -6,7 +6,7 @@ import 'package:valence_pkpd/valence_pkpd.dart';
 void main() {
   group('Pharmacology audit engine remediation (0.3.0-alpha.5)', () {
     test(
-      '#1 MAP clearance calibration scales depot_clearance, oral_ke, and sl_k_elim',
+      '#1 MAP clearance calibration scales depot_clearance and oral_ke',
       () {
         final ev = DrugRecord.fromRawJson({
           'drug_id': 'hrt_ev',
@@ -250,16 +250,16 @@ void main() {
     );
 
     test(
-      '#6 Active metabolite uses parentKe pole when kForm differs from parentKe',
+      '#6 Active metabolite cascade pole is the parent elimination rate',
       () {
         // Parent ke = 0.4 h^-1, metabolite k_elim = 0.1 h^-1, ka = 1.5 h^-1, fm = 0.5.
-        // If kForm = 0.2 (= fm * parentKe), the true ODE peak time depends on parentKe=0.4, NOT 0.2.
+        // Formation is fm * parentKe; there is no separate formation-rate
+        // pole (a pole at fm * parentKe = 0.2 would be wrong).
         final atFastPole = activeMetaboliteAmount(
           tau: 2.0,
           doseMg: 100.0,
           parentF: 1.0,
           ka: 1.5,
-          kForm: 0.2,
           parentKe: 0.4,
           kElimMet: 0.1,
           formationFrac: 0.5,

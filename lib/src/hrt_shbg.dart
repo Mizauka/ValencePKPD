@@ -446,7 +446,8 @@ E2ShbgPrediction? predictE2HrtShbg({
   for (var i = 0; i < grid.length; i++) {
     final raw = e2Simulation.concentrations[i];
     if (!raw.isFinite || raw <= 0) continue;
-    final pg = tryConvertConcentration(raw, e2Unit, 'pg/mL', e2Mw) ?? raw;
+    // Strict: unknown displayUnit throws rather than treating raw as pg/mL.
+    final pg = convertConcentration(raw, e2Unit, 'pg/mL', e2Mw);
     if (pg.isFinite && pg > 0) {
       e2PgMl[i] = pg;
       anyPositiveE2 = true;
@@ -473,7 +474,7 @@ E2ShbgPrediction? predictE2HrtShbg({
         grid[i],
       );
       if (rawT.isFinite && rawT > 0) {
-        tNgdL[i] = tryConvertConcentration(rawT, tUnit, 'ng/dL', tMw) ?? 0.0;
+        tNgdL[i] = convertConcentration(rawT, tUnit, 'ng/dL', tMw);
       }
     }
   }

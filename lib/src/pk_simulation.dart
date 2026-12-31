@@ -116,9 +116,20 @@ Map<String, double> _scaleClearanceParamMap(
   if (oralKe != null && oralKe > 0) {
     out['oral_ke'] = oralKe * clMultiplier;
   }
-  final slKElim = out['sl_k_elim'];
-  if (slKElim != null && slKElim > 0) {
-    out['sl_k_elim'] = slKElim * clMultiplier;
+  // Note: no route-specific elimination scaling (e.g. a legacy `sl_k_elim`):
+  // systemic clearance is route-independent (see sublingualDualAmount).
+  // Two-compartment distribution rates scale homogeneously with the terminal
+  // rate (half_life above): scaling betaTarget alone while holding k21 fixed
+  // would drive betaTarget toward/past k21, where the derived k10 diverges
+  // and then degrades to one compartment. Homogeneous scaling preserves the
+  // k21 / betaTarget ratio (and AUC = F*Dose/CL scaling) at every MAP step,
+  // so MAP can never manufacture a betaTargetUnreachable degradation that
+  // was absent at baseline.
+  for (final key in const ['k12', 'k21']) {
+    final v = out[key];
+    if (v != null && v > 0) {
+      out[key] = v * clMultiplier;
+    }
   }
   final k3 = out['k3'];
   if (k3 != null && k3 > 0) {
@@ -288,6 +299,12 @@ IndividualPkMapEstimate? estimateIndividualPkMap({
     for (final c in bestSim.concentrations)
       c > 0 && c.isFinite ? c * fit.fvMultiplier : 0.0,
   ];
+  final calibratedMet = bestSim.metaboliteConcentrations == null
+      ? null
+      : [
+          for (final c in bestSim.metaboliteConcentrations!)
+            c > 0 && c.isFinite ? c * fit.fvMultiplier : 0.0,
+        ];
   return IndividualPkMapEstimate(
     clMultiplier: fit.clMultiplier,
     fvMultiplier: fit.fvMultiplier,
@@ -295,6 +312,7 @@ IndividualPkMapEstimate? estimateIndividualPkMap({
     etaFv: fit.etaFv,
     usedObsCount: fit.usedObsCount,
     objectiveValue: fit.objectiveValue,
+    betaTargetUnreachable: bestSim.betaTargetUnreachable,
     calibratedOutput: SimulationOutput(
       timeH: bestSim.timeH,
       concentrations: calibratedConc,
@@ -303,6 +321,9 @@ IndividualPkMapEstimate? estimateIndividualPkMap({
       groupId: bestSim.groupId,
       displayUnit: bestSim.displayUnit,
       molecularWeight: bestSim.molecularWeight,
+      metaboliteConcentrations: calibratedMet,
+      activeMetaboliteName: bestSim.activeMetaboliteName,
+      betaTargetUnreachable: bestSim.betaTargetUnreachable,
     ),
   );
 }
@@ -622,6 +643,13 @@ double _estimateWidmarkClearanceHorizonH(
   return dynamicTail.clamp(36.0, 24.0 * 14.0);
 }
 
+/// Per-dose amount kernel plus diagnostics raised while building it.
+typedef _DoseKernel = ({
+  double Function(double tau, double doseMg) evalAmount,
+  double maxTau,
+  bool betaTargetUnreachable,
+});
+
 SimulationOutput? _simulateGroup({
   required String groupId,
   required List<({DoseRecord dose, DrugRecord drug})> items,
@@ -700,10 +728,11 @@ SimulationOutput? _simulateGroup({
       widmarkROverride: effectiveWidmarkR,
     );
     final resolvedUnit = displayUnit.isNotEmpty ? displayUnit : 'mg/dL';
+    // Strict: an unrecognized displayUnit (or molar unit without MW) throws
+    // instead of silently labelling mg/dL values with the wrong unit.
     final unitFactor = normalizeUnitKey(resolvedUnit) == 'mg/dl'
         ? 1.0
-        : (tryConvertConcentration(1.0, 'mg/dL', resolvedUnit, molecularWeight) ??
-              1.0);
+        : convertConcentration(1.0, 'mg/dL', resolvedUnit, molecularWeight);
     final concentrations = (unitFactor - 1.0).abs() > 1e-12
         ? [for (final c in rawConcMgDl) c * unitFactor]
         : rawConcMgDl;
@@ -736,26 +765,11 @@ SimulationOutput? _simulateGroup({
     },
   );
 
-  final kernelCache =
-      <
-        String,
-        ({
-          double Function(double tau, double doseMg) evalAmount,
-          double maxTau,
-        })
-      >{};
-  final metKernelCache =
-      <
-        String,
-        ({
-          double Function(double tau, double doseMg) evalAmount,
-          double maxTau,
-        })?
-      >{};
+  final kernelCache = <String, _DoseKernel>{};
+  final metKernelCache = <String, _DoseKernel?>{};
   final molarCache = <String, double>{};
 
-  ({double Function(double tau, double doseMg) evalAmount, double maxTau})
-  getKernel(DrugRecord drug, DoseRecord dose, double wearH) {
+  _DoseKernel getKernel(DrugRecord drug, DoseRecord dose, double wearH) {
     final route = (dose.route.isEmpty ? 'oral' : dose.route).toLowerCase();
     final ex = dose.extras;
     final exKey = ex != null
@@ -793,8 +807,7 @@ SimulationOutput? _simulateGroup({
     return built;
   }
 
-  ({double Function(double tau, double doseMg) evalAmount, double maxTau})?
-  getMetaboliteKernel(DrugRecord drug, String route) {
+  _DoseKernel? getMetaboliteKernel(DrugRecord drug, String route) {
     if (drug.activeMetabolite == null) return null;
     final cacheKey = '${drug.drugId}::$route';
     if (metKernelCache.containsKey(cacheKey)) return metKernelCache[cacheKey];
@@ -834,16 +847,8 @@ SimulationOutput? _simulateGroup({
           double wearH,
           String route,
           DrugRecord drug,
-          ({
-            double Function(double tau, double doseMg) evalAmount,
-            double maxTau,
-          })
-          kernel,
-          ({
-            double Function(double tau, double doseMg) evalAmount,
-            double maxTau,
-          })?
-          metKernel,
+          _DoseKernel kernel,
+          _DoseKernel? metKernel,
         })
       >[];
 
@@ -1084,11 +1089,13 @@ SimulationOutput? _simulateGroup({
     molecularWeight: molecularWeight,
     metaboliteConcentrations: metaboliteConcentrations,
     activeMetaboliteName: activeMetName,
+    betaTargetUnreachable: preparedDoses.any(
+      (d) => d.kernel.betaTargetUnreachable,
+    ),
   );
 }
 
-({double Function(double tau, double doseMg) evalAmount, double maxTau})
-_buildDoseKernel(
+_DoseKernel _buildDoseKernel(
   DrugRecord drug,
   String route,
   double molarFactor,
@@ -1100,7 +1107,11 @@ _buildDoseKernel(
   if (route == 'patchremove' ||
       drug.trackedOnly ||
       drug.modelType == ModelType.trackedOnly) {
-    return (evalAmount: (_, _) => 0.0, maxTau: 0.0);
+    return (
+      evalAmount: (_, _) => 0.0,
+      maxTau: 0.0,
+      betaTargetUnreachable: false,
+    );
   }
 
   final routeOverride = drug.routeParams?[route];
@@ -1151,6 +1162,7 @@ _buildDoseKernel(
         isPellet: isPellet,
       ),
       maxTau: safeWear + horizonFromRate(minTailRate, 72.0),
+      betaTargetUnreachable: false,
     );
   }
 
@@ -1174,6 +1186,7 @@ _buildDoseKernel(
         k3,
       ),
       maxTau: horizonFromRate(slowRates.reduce(math.min), 24.0 * 7),
+      betaTargetUnreachable: false,
     );
   }
 
@@ -1184,6 +1197,7 @@ _buildDoseKernel(
     return (
       evalAmount: (tau, doseMg) => stable2StepAmount(tau, doseMg, f, ka, k3),
       maxTau: horizonFromRate(math.min(ka, k3), 24.0 * 7),
+      betaTargetUnreachable: false,
     );
   }
 
@@ -1196,6 +1210,7 @@ _buildDoseKernel(
     return (
       evalAmount: (tau, doseMg) => ivBolusAmount(tau, doseMg, ke, f),
       maxTau: horizonFromRate(ke, 24.0 * 7),
+      betaTargetUnreachable: false,
     );
   }
 
@@ -1232,6 +1247,7 @@ _buildDoseKernel(
           k1Scale: k1Scale,
         ),
         maxTau: horizonFromRate(minRate, 24.0 * 21),
+        betaTargetUnreachable: false,
       );
     }
 
@@ -1254,6 +1270,7 @@ _buildDoseKernel(
           k3Override: k3,
         ),
         maxTau: horizonFromRate(rates.reduce(math.min), 24.0 * 7),
+        betaTargetUnreachable: false,
       );
     }
 
@@ -1268,6 +1285,7 @@ _buildDoseKernel(
         evalAmount: (tau, doseMg) =>
             oneCompartmentAmount(tau, doseMg * molarFactor, model),
         maxTau: horizonFromRate(minRate, 24.0 * 7),
+        betaTargetUnreachable: false,
       );
     }
 
@@ -1286,6 +1304,7 @@ _buildDoseKernel(
         math.min(mergedParams['oral_ka'] ?? 0.32, k3),
         24.0 * 7,
       ),
+      betaTargetUnreachable: false,
     );
   }
 
@@ -1308,6 +1327,7 @@ _buildDoseKernel(
         ),
         24.0 * 7,
       ),
+      betaTargetUnreachable: false,
     );
   }
 
@@ -1331,6 +1351,7 @@ _buildDoseKernel(
         alloFactor: alloFactor,
       ),
       maxTau: horizonFromRate(minRate, 24.0 * 7),
+      betaTargetUnreachable: false,
     );
   }
 
@@ -1347,6 +1368,7 @@ _buildDoseKernel(
       evalAmount: (tau, doseMg) =>
           twoCompartmentAmount(tau, doseMg * molarFactor, model),
       maxTau: horizonFromRate(minRate, 24.0 * 7),
+      betaTargetUnreachable: model.betaTargetUnreachable,
     );
   }
 
@@ -1361,11 +1383,11 @@ _buildDoseKernel(
     evalAmount: (tau, doseMg) =>
         oneCompartmentAmount(tau, doseMg * molarFactor, model),
     maxTau: horizonFromRate(minRate, 24.0 * 7),
+    betaTargetUnreachable: false,
   );
 }
 
-({double Function(double tau, double doseMg) evalAmount, double maxTau})?
-_buildActiveMetaboliteKernel({
+_DoseKernel? _buildActiveMetaboliteKernel({
   required DrugRecord drug,
   required String route,
   required double molarFactor,
@@ -1400,9 +1422,6 @@ _buildActiveMetaboliteKernel({
             mergedParams['beta'] ??
             0.1);
   final parentKe = parentKeBase * alloFactor;
-  final kForm =
-      ((met.kForm != null && met.kForm! > 0) ? met.kForm! : parentKeBase) *
-      alloFactor;
   final kElimMet = (math.ln2 / met.halfLife) * alloFactor;
 
   final metMw =
@@ -1445,7 +1464,6 @@ _buildActiveMetaboliteKernel({
           doseMg: doseMg,
           parentF: parentF,
           ka: ka,
-          kForm: kForm,
           parentKe: parentKe,
           kElimMet: kElimMet,
           formationFrac: met.formationFrac,
@@ -1454,6 +1472,7 @@ _buildActiveMetaboliteKernel({
         ) *
         equivScale,
     maxTau: maxTau,
+    betaTargetUnreachable: false,
   );
 }
 

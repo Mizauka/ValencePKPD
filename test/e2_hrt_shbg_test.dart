@@ -33,7 +33,6 @@ DrugRecord _makeOralSublingualE2() => DrugRecord.fromRawJson({
     'sublingual': {
       'sublingual_dual': 1,
       'sl_ka': 1.8,
-      'sl_k_elim': 1.2,
       'hydrolysis_k2': 0,
       'sl_theta_quick': 0.01,
       'sl_theta_casual': 0.04,

@@ -141,16 +141,28 @@ double? tryMgPerMlToUnitFactor(String unit, [double molecularWeight = 0]) {
   }
 }
 
+/// Strict variant of [tryMgPerMlToUnitFactor]: throws [ArgumentError] for an
+/// unrecognized [unit] (including blank) or a molar [unit] without a positive
+/// finite [molecularWeight], instead of silently assuming `mg/L` (or
+/// MW = 1000 g/mol) and mis-scaling concentrations by orders of magnitude.
+/// Callers that accept an omitted display unit must normalize it to an
+/// explicit unit (e.g. `mg/L`) before calling.
 double mgPerMlToUnitFactor(String unit, [double molecularWeight = 0]) {
   final exact = tryMgPerMlToUnitFactor(unit, molecularWeight);
   if (exact != null) return exact;
-  // Legacy fallback only when molar unit lacks MW or display unit is blank.
-  final u = normalizeUnitKey(unit);
-  final molarScale = _molarScalePerMolPerL(u);
-  if (molarScale != null) {
-    return molarScale / 1000.0;
+  if (isMolarConcentrationUnit(unit)) {
+    throw ArgumentError.value(
+      molecularWeight,
+      'molecularWeight',
+      'Positive molecularWeight (g/mol) is required for molar concentration '
+          'unit "$unit".',
+    );
   }
-  return 1e3;
+  throw ArgumentError.value(
+    unit,
+    'unit',
+    'Unrecognized concentration unit "$unit".',
+  );
 }
 
 /// Attempts to convert concentration [value] from [fromUnit] to [toUnit].
@@ -201,8 +213,9 @@ double? tryConvertConcentration(
 
 /// Converts concentration [value] from [fromUnit] to [toUnit].
 ///
-/// Throws [ArgumentError] when converting between mass and molar concentration
-/// units with a missing or non-positive [molecularWeight].
+/// Throws [ArgumentError] when either unit is unrecognized, or when converting
+/// between mass and molar concentration units with a missing or non-positive
+/// [molecularWeight].
 double convertConcentration(
   double value,
   String fromUnit,
@@ -216,11 +229,21 @@ double convertConcentration(
     molecularWeight,
   );
   if (converted == null) {
-    throw ArgumentError.value(
-      molecularWeight,
-      'molecularWeight',
-      'Positive molecularWeight (g/mol) is required to convert between mass '
-          'and molar concentration units ("$fromUnit" -> "$toUnit").',
+    final crossesMassMolar =
+        isMolarConcentrationUnit(fromUnit) !=
+        isMolarConcentrationUnit(toUnit);
+    if (crossesMassMolar &&
+        (!molecularWeight.isFinite || molecularWeight <= 0)) {
+      throw ArgumentError.value(
+        molecularWeight,
+        'molecularWeight',
+        'Positive molecularWeight (g/mol) is required to convert between mass '
+            'and molar concentration units ("$fromUnit" -> "$toUnit").',
+      );
+    }
+    throw ArgumentError(
+      'Unrecognized concentration unit in conversion '
+      '"$fromUnit" -> "$toUnit".',
     );
   }
   return converted;
@@ -232,6 +255,34 @@ double convertConcentration(
   double? targetMax,
 }) {
   final nativeKey = normalizeUnitKey(nativeUnit);
+  if (nativeKey.isNotEmpty && isMolarConcentrationUnit(nativeUnit)) {
+    // No molecular weight is available here to convert molar -> mass units;
+    // keep the native molar unit instead of mislabelling the value as mg/L.
+    return (unit: nativeUnit.trim(), factor: 1.0);
+  }
+  if (nativeKey.isNotEmpty &&
+      tryMgPerMlToUnitFactor(nativeUnit) == null) {
+    throw ArgumentError.value(
+      nativeUnit,
+      'nativeUnit',
+      'Unrecognized concentration unit "$nativeUnit".',
+    );
+  }
+  final isListedMassUnit = kMassConcentrationUnits.any(
+    (u) => normalizeUnitKey(u) == nativeKey,
+  );
+  if (nativeKey.isNotEmpty && !isListedMassUnit) {
+    // Recognized mass unit outside the auto-pick candidate set (e.g. mg/mL,
+    // g/L, % BAC): rescale through mg/L so the returned factor stays
+    // relative to the caller's native unit.
+    final toMgL = convertConcentration(1, nativeUnit, 'mg/L');
+    final picked = autoPickConcentrationUnit(
+      peakInNative * toMgL,
+      'mg/L',
+      targetMax: targetMax == null ? null : targetMax * toMgL,
+    );
+    return (unit: picked.unit, factor: picked.factor * toMgL);
+  }
   final safeNative = kMassConcentrationUnits.firstWhere(
     (u) => normalizeUnitKey(u) == nativeKey,
     orElse: () => 'mg/L',

@@ -37,6 +37,12 @@ class DrugConcentrationPoint {
     required this.unit,
     required this.predicted,
     this.calibrated,
+    this.hasUncertaintyBand = false,
+    this.ci95Low,
+    this.ci95High,
+    this.ci68Low,
+    this.ci68High,
+    this.betaTargetUnreachable = false,
   });
 
   final String drugName;
@@ -45,6 +51,24 @@ class DrugConcentrationPoint {
   final String unit;
   final double predicted;
   final double? calibrated;
+
+  /// True only when a calibration band with a genuine uncertainty interval
+  /// (e.g. OU-Kalman) backs [calibrated]. False for uncalibrated points and
+  /// for deterministic point-ratio calibration, whose zero-width intervals
+  /// must not be presented as certainty; in those cases the CI fields below
+  /// are null.
+  final bool hasUncertaintyBand;
+
+  /// Interpolated 95% / 68% credible bounds at the snapshot time, in [unit].
+  /// Non-null only when [hasUncertaintyBand] is true.
+  final double? ci95Low;
+  final double? ci95High;
+  final double? ci68Low;
+  final double? ci68High;
+
+  /// Diagnostic propagated from the simulation: a two-compartment kernel
+  /// degraded to one compartment because `k21 <= betaTarget`.
+  final bool betaTargetUnreachable;
 
   bool get hasCalibration => calibrated != null;
   double get effective => calibrated ?? predicted;
@@ -174,6 +198,17 @@ class PharmacologicalSnapshot {
   List<DrugEffectPoint> get activeEffects =>
       effects.where((e) => e.isActive).toList(growable: false);
 
+  /// True when any concentration curve degraded from two compartments to one
+  /// because `k21 <= betaTarget` (model/data-quality diagnostic).
+  bool get anyBetaTargetUnreachable =>
+      concentrations.any((c) => c.betaTargetUnreachable);
+
+  /// True when any calibrated concentration lacks an uncertainty band
+  /// (deterministic point-ratio calibration): its point estimate must not be
+  /// presented with a zero-width "certainty" interval.
+  bool get anyCalibrationWithoutUncertaintyBand =>
+      concentrations.any((c) => c.hasCalibration && !c.hasUncertaintyBand);
+
   bool get hasHighRiskDdi =>
       activeDdiWarnings.any((w) => isHighRiskDdi(w.severity));
 
@@ -253,9 +288,18 @@ PharmacologicalSnapshot buildPharmacologicalSnapshotAt({
             interpolateConcentration(r.timeH, r.concentrations, epochH) ?? 0.0;
         final band =
             calibrationBands[r.drugName] ?? calibrationBands[r.groupId];
-        final calibrated =
-            (band != null && band.calibrated.length == r.timeH.length)
-            ? interpolateConcentration(r.timeH, band.calibrated, epochH)
+        final bandUsable =
+            band != null && band.calibrated.length == r.timeH.length;
+        final calibrated = bandUsable
+            ? interpolateConcentration(r.timeH, band!.calibrated, epochH)
+            : null;
+        // Only expose CI bounds for a genuine uncertainty band; a
+        // deterministic ratio band's zero-width intervals stay hidden.
+        final hasBand =
+            band != null && bandUsable && band.hasUncertaintyBand;
+        double? ciAt(List<double> series) =>
+            (hasBand && series.length == r.timeH.length)
+            ? interpolateConcentration(r.timeH, series, epochH)
             : null;
         return DrugConcentrationPoint(
           drugName: r.drugName,
@@ -264,6 +308,12 @@ PharmacologicalSnapshot buildPharmacologicalSnapshotAt({
           unit: r.displayUnit.isNotEmpty ? r.displayUnit : 'mg/L',
           predicted: predicted,
           calibrated: calibrated,
+          hasUncertaintyBand: hasBand,
+          ci95Low: ciAt(band?.ci95Low ?? const []),
+          ci95High: ciAt(band?.ci95High ?? const []),
+          ci68Low: ciAt(band?.ci68Low ?? const []),
+          ci68High: ciAt(band?.ci68High ?? const []),
+          betaTargetUnreachable: r.betaTargetUnreachable,
         );
       }(),
   ];

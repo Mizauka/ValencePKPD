@@ -534,6 +534,16 @@ SimulationOutput applyCalibrationToSimulationOutput(
     final ratio = (cal / base).clamp(lo, hi);
     out[i] = base * ratio;
   }
+  // Scale the metabolite component by the same per-point ratio applied to
+  // the total so the component/total relationship stays consistent.
+  final met = sim.metaboliteConcentrations;
+  final scaledMet = (met != null && met.length == n)
+      ? List<double>.generate(n, (i) {
+          final base = sim.concentrations[i];
+          if (!base.isFinite || base <= 0 || !met[i].isFinite) return 0.0;
+          return met[i] * (out[i] / base);
+        })
+      : null;
   return SimulationOutput(
     timeH: sim.timeH,
     concentrations: out,
@@ -542,6 +552,9 @@ SimulationOutput applyCalibrationToSimulationOutput(
     groupId: sim.groupId,
     displayUnit: sim.displayUnit,
     molecularWeight: sim.molecularWeight,
+    metaboliteConcentrations: scaledMet,
+    activeMetaboliteName: sim.activeMetaboliteName,
+    betaTargetUnreachable: sim.betaTargetUnreachable,
   );
 }
 
@@ -597,6 +610,7 @@ class IndividualPkMapEstimate {
     required this.usedObsCount,
     required this.objectiveValue,
     this.calibratedOutput,
+    this.betaTargetUnreachable = false,
   });
 
   final double clMultiplier;
@@ -606,6 +620,13 @@ class IndividualPkMapEstimate {
   final int usedObsCount;
   final double objectiveValue;
   final SimulationOutput? calibratedOutput;
+
+  /// Diagnostic: true when the fitted simulation degraded a two-compartment
+  /// model to one compartment (`k21 <= betaTarget`). MAP clearance scaling is
+  /// homogeneous in the disposition rates, so this can only reflect a
+  /// baseline parameter set that was already unreachable, never a degradation
+  /// manufactured by the MAP search itself.
+  final bool betaTargetUnreachable;
 }
 
 /// Solves the 2-parameter log-normal MAP objective over `(etaCl, etaFv)` by
