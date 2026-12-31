@@ -562,6 +562,112 @@ void main() {
     });
 
     test(
+      'buildPharmacologicalSnapshotAt uses calibrated PK tails for DDI while preserving raw predicted concentrations',
+      () {
+        final engine = ValenceEngine();
+        engine.registerDrugRecords([_clonazepamDrug(), _alcoholDrug()]);
+        const t0 = 500000.0;
+        engine.addDose(
+          const DoseRecord(
+            doseId: 'cal-s1',
+            drugId: 'journal_clonazepam',
+            doseAmount: 1.0,
+            timestamp: t0,
+            route: 'oral',
+          ),
+        );
+        engine.addDose(
+          const DoseRecord(
+            doseId: 'cal-s2',
+            drugId: 'journal_alcohol',
+            doseAmount: 28000.0,
+            timestamp: t0 + 180.0,
+            route: 'oral',
+          ),
+        );
+        final sim = engine.runSimulation();
+        final clonSim = sim.firstWhere((r) => r.groupId == 'clonazepam');
+        final rawAt24 = interpolateConcentration(
+          clonSim.timeH,
+          clonSim.concentrations,
+          t0 + 24.0,
+        )!;
+        final band = computeCalibrationBand(
+          model: CalibrationModelType.ratio,
+          sim: clonSim,
+          labResults: [
+            LabResult(
+              id: 'lab-high',
+              timeH: t0 + 24.0,
+              concValue: rawAt24 * 3.0,
+              unit: clonSim.displayUnit,
+              groupId: clonSim.groupId,
+            ),
+          ],
+        )!;
+        final bands = {clonSim.drugName: band};
+        final calibratedPk = applyCalibrationsToSimulationOutputs(sim, bands);
+        final evalH = t0 + 181.0;
+
+        final expectedDdi = evaluateActiveInteractions(
+          engine.getAllDoses(),
+          engine.getDrug,
+          config: ddiConfig,
+          nowH: evalH,
+          weightKg: engine.getWeight(),
+          pkResults: calibratedPk,
+        );
+
+        final snapExplicit = buildPharmacologicalSnapshotAt(
+          epochH: evalH,
+          pkResults: sim,
+          calibratedPkResults: calibratedPk,
+          calibrationBands: bands,
+          effectSeries: const [],
+          toleranceStates: const [],
+          allDoses: engine.getAllDoses(),
+          resolveDrug: engine.getDrug,
+          ddiConfig: ddiConfig,
+          weightKg: engine.getWeight(),
+        );
+        final snapDerived = buildPharmacologicalSnapshotAt(
+          epochH: evalH,
+          pkResults: sim,
+          calibrationBands: bands,
+          effectSeries: const [],
+          toleranceStates: const [],
+          allDoses: engine.getAllDoses(),
+          resolveDrug: engine.getDrug,
+          ddiConfig: ddiConfig,
+          weightKg: engine.getWeight(),
+        );
+
+        expect(
+          snapExplicit.activeDdiWarnings.map((w) => w.id).toList(),
+          equals(expectedDdi.map((w) => w.id).toList()),
+        );
+        expect(
+          snapDerived.activeDdiWarnings.map((w) => w.id).toList(),
+          equals(expectedDdi.map((w) => w.id).toList()),
+        );
+        if (expectedDdi.isNotEmpty) {
+          expect(
+            snapExplicit.activeDdiWarnings.first.activeUntilH,
+            closeTo(expectedDdi.first.activeUntilH, 1e-6),
+          );
+          expect(
+            snapDerived.activeDdiWarnings.first.activeUntilH,
+            closeTo(expectedDdi.first.activeUntilH, 1e-6),
+          );
+        }
+
+        final concPt = snapExplicit.concentrationForGroup('clonazepam')!;
+        expect(concPt.hasCalibration, isTrue);
+        expect(concPt.calibrated!, greaterThan(concPt.predicted));
+      },
+    );
+
+    test(
       'detects Lithium + Psychedelic danger DDI, Antipsychotic + Opioid unsafe DDI, and 24h danger dose load',
       () {
         final lithium = DrugRecord.fromRawJson({

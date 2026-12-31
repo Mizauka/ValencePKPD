@@ -210,6 +210,7 @@ class PharmacologicalSnapshot {
 PharmacologicalSnapshot buildPharmacologicalSnapshotAt({
   required double epochH,
   required List<SimulationOutput> pkResults,
+  List<SimulationOutput>? calibratedPkResults,
   required Map<String, CalibrationBand> calibrationBands,
   required List<EffectSeries> effectSeries,
   required List<SubstanceToleranceState> toleranceStates,
@@ -224,7 +225,8 @@ PharmacologicalSnapshot buildPharmacologicalSnapshotAt({
       () {
         final predicted =
             interpolateConcentration(r.timeH, r.concentrations, epochH) ?? 0.0;
-        final band = calibrationBands[r.drugName];
+        final band =
+            calibrationBands[r.drugName] ?? calibrationBands[r.groupId];
         final calibrated =
             (band != null && band.calibrated.length == r.timeH.length)
             ? interpolateConcentration(r.timeH, band.calibrated, epochH)
@@ -311,12 +313,16 @@ PharmacologicalSnapshot buildPharmacologicalSnapshotAt({
       }(),
   ];
 
+  final ddiPkResults =
+      calibratedPkResults ??
+      applyCalibrationsToSimulationOutputs(pkResults, calibrationBands);
   final ddiWarnings = evaluateActiveInteractions(
     allDoses,
     resolveDrug,
     config: ddiConfig,
     nowH: epochH,
     weightKg: weightKg,
+    pkResults: ddiPkResults,
   );
 
   final recent24h = [
