@@ -202,6 +202,7 @@ class E2ShbgPrediction {
     required this.isE2Calibrated,
     required this.oralFirstPassFraction,
     required this.adiposityShbgFactor,
+    this.ageShbgFactor = 1.0,
   });
 
   final List<double> timeH;
@@ -212,7 +213,7 @@ class E2ShbgPrediction {
   final List<double> bioavailableE2Percent;
 
   /// Off-E2 / pre-stimulation baseline SHBG (`nmol/L`) after body-composition
-  /// adjustment or explicit user baseline.
+  /// and developmental age adjustment or explicit user baseline.
   final double baselineShbgNmolL;
 
   /// Predicted (or SHBG-lab-anchored) SHBG at `nowH` (`nmol/L`).
@@ -243,6 +244,11 @@ class E2ShbgPrediction {
   /// BMI / body-fat adiposity modifier applied to baseline SHBG (`1.0` neutral,
   /// `< 1.0` higher adiposity/insulin suppression, `> 1.0` leaner baseline).
   final double adiposityShbgFactor;
+
+  /// Developmental & senescence age modifier applied to baseline SHBG (`1.0`
+  /// neutral for 18–35 yr or explicit baseline, `> 1.0` in early puberty and
+  /// older adulthood).
+  final double ageShbgFactor;
 
   /// Interpolates SHBG and free/bioavailable E2 at an arbitrary [epochH].
   ({
@@ -315,6 +321,27 @@ double computeAdiposityShbgFactor(UserPhysiology physiology) {
     return math.exp(-0.032 * (bmi - 22.0)).clamp(0.45, 1.55);
   }
   return 1.0;
+}
+
+/// Computes the lifespan developmental & senescence age modulation multiplier
+/// on off-HRT baseline hepatic SHBG synthesis (Kelsey et al. 2014; Vermeulen
+/// 1996):
+/// - Early puberty (`10–17 yr`): elevated pre-/early-pubertal SHBG converging
+///   downward toward adult levels by age 18.
+/// - Young & prime adulthood (`18–35 yr`): neutral adult plateau (`1.0`).
+/// - Midlife to advanced age (`> 35 yr`): gradual ~0.85%/yr upward drift as
+///   GH/IGF-1 declines.
+///
+/// Returns `1.0` when age is omitted.
+double computeAgeShbgFactor(UserPhysiology physiology) {
+  final age = physiology.effectiveAgeYears;
+  if (age == null || !age.isFinite) return 1.0;
+  if (age < 18.0) {
+    final norm = ((18.0 - age) / 8.0).clamp(0.0, 1.0);
+    return (1.0 + 0.65 * math.pow(norm, 1.6).toDouble()).clamp(1.0, 1.70);
+  }
+  if (age <= 35.0) return 1.0;
+  return math.exp(0.0085 * (age - 35.0)).clamp(1.0, 1.60);
 }
 
 bool _isE2Drug(DrugRecord drug) {
@@ -536,13 +563,19 @@ E2ShbgPrediction? predictE2HrtShbg({
       ? (recentSwallowedE2Mg / recentTotalE2EquivMg).clamp(0.0, 1.0)
       : (hasPastPortalDose ? 1.0 : 0.0);
 
-  // Baseline SHBG adjusted for BMI / body fat unless explicitly overridden.
+  // Baseline SHBG adjusted for BMI/body fat and developmental age unless
+  // explicitly overridden.
   final hasCustomBaseline = physiology.validBaselineShbgNmolL != null;
   final rawAdiposityFactor = computeAdiposityShbgFactor(physiology);
+  final rawAgeFactor = computeAgeShbgFactor(physiology);
   final effectiveAdiposityFactor = hasCustomBaseline ? 1.0 : rawAdiposityFactor;
+  final effectiveAgeFactor = hasCustomBaseline ? 1.0 : rawAgeFactor;
   final baselineShbg = hasCustomBaseline
       ? physiology.validBaselineShbgNmolL!.clamp(8.0, 250.0)
-      : (kDefaultBaselineShbgNmolL * rawAdiposityFactor).clamp(15.0, 95.0);
+      : (kDefaultBaselineShbgNmolL * rawAdiposityFactor * rawAgeFactor).clamp(
+          15.0,
+          115.0,
+        );
 
   // Precompute intra-hepatic portal E2 signaling pool (mg/24h equiv) via exact
   // analytical Bateman solution of:
@@ -791,5 +824,6 @@ E2ShbgPrediction? predictE2HrtShbg({
     isE2Calibrated: isE2Calibrated,
     oralFirstPassFraction: oralFirstPassFraction,
     adiposityShbgFactor: effectiveAdiposityFactor,
+    ageShbgFactor: effectiveAgeFactor,
   );
 }

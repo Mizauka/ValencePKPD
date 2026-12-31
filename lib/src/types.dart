@@ -260,6 +260,135 @@ enum BodyCompositionScalingMode {
   }
 }
 
+/// Objective human developmental & pharmacokinetic age brackets (§10.10, §20.11).
+///
+/// Boundaries align with established developmental physiology and clinical
+/// pharmacology milestones (Tanner pubertal SHBG transition, epiphyseal &
+/// neurodevelopmental maturation, adult PopPK peak/steady-state reference,
+/// midlife sarcopenia & GFR inflection, and geriatric organ-reserve decline).
+enum AgeBracket {
+  /// 10–13 yr: Early puberty / peripubertal transition (Tanner I–III; SHBG
+  /// still markedly elevated above adult baseline; higher relative TBW &
+  /// weight-normalized hepatic metabolism).
+  earlyPuberty(
+    id: 'early_puberty',
+    minAgeYears: 10,
+    maxAgeYears: 13,
+    representativeAgeYears: 12.0,
+  ),
+
+  /// 14–17 yr: Mid-to-late adolescence (Tanner IV–V; CYP/renal clearance
+  /// maturing to adult peak; SHBG converging toward young-adult baseline).
+  lateAdolescence(
+    id: 'late_adolescence',
+    minAgeYears: 14,
+    maxAgeYears: 17,
+    representativeAgeYears: 16.0,
+  ),
+
+  /// 18–25 yr: Young adulthood / somatic peak (epiphyseal fusion complete,
+  /// peak GFR and hepatic blood flow, prefrontal myelination completing ~25 yr).
+  youngAdult(
+    id: 'young_adult',
+    minAgeYears: 18,
+    maxAgeYears: 25,
+    representativeAgeYears: 22.0,
+  ),
+
+  /// 26–39 yr: Established / prime adulthood (PopPK adult reference plateau;
+  /// reference anchor at 30 yr where all age multipliers equal 1.0).
+  primeAdult(
+    id: 'prime_adult',
+    minAgeYears: 26,
+    maxAgeYears: 39,
+    representativeAgeYears: 32.0,
+  ),
+
+  /// 40–59 yr: Midlife metabolic transition (progressive sarcopenia and
+  /// visceral adiposity drift, linear GFR and hepatic blood-flow decline,
+  /// gradual upward SHBG drift).
+  midlife(
+    id: 'midlife',
+    minAgeYears: 40,
+    maxAgeYears: 59,
+    representativeAgeYears: 50.0,
+  ),
+
+  /// 60–74 yr: Early geriatric / older adulthood (GFR ~25–35% below young-adult
+  /// peak, lower Phase I hepatic clearance and TBW, higher SHBG).
+  olderAdult(
+    id: 'older_adult',
+    minAgeYears: 60,
+    maxAgeYears: 74,
+    representativeAgeYears: 67.0,
+  ),
+
+  /// 75+ yr: Advanced age / late geriatric (markedly reduced renal and hepatic
+  /// perfusion reserve, smaller hydrophilic Vd, prolonged lipophilic half-life,
+  /// elevated SHBG).
+  advancedAge(
+    id: 'advanced_age',
+    minAgeYears: 75,
+    maxAgeYears: null,
+    representativeAgeYears: 80.0,
+  );
+
+  const AgeBracket({
+    required this.id,
+    required this.minAgeYears,
+    required this.maxAgeYears,
+    required this.representativeAgeYears,
+  });
+
+  final String id;
+  final int minAgeYears;
+  final int? maxAgeYears;
+  final double representativeAgeYears;
+
+  static AgeBracket? tryFromId(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return null;
+    final norm = raw
+        .trim()
+        .toLowerCase()
+        .replaceAll('-', '_')
+        .replaceAll(' ', '_');
+    return switch (norm) {
+      'early_puberty' || 'earlypuberty' || '10_13' => AgeBracket.earlyPuberty,
+      'late_adolescence' || 'lateadolescence' || '14_17' =>
+        AgeBracket.lateAdolescence,
+      'young_adult' || 'youngadult' || '18_25' => AgeBracket.youngAdult,
+      'prime_adult' || 'primeadult' || '26_39' => AgeBracket.primeAdult,
+      'midlife' || 'middle_adult' || '40_59' => AgeBracket.midlife,
+      'older_adult' || 'olderadult' || 'early_geriatric' || '60_74' =>
+        AgeBracket.olderAdult,
+      'advanced_age' ||
+      'advancedage' ||
+      'late_geriatric' ||
+      '75_plus' ||
+      '75+' => AgeBracket.advancedAge,
+      _ => null,
+    };
+  }
+
+  /// Maps a valid exact age (`[10, 120]`) to its objective developmental stage.
+  static AgeBracket? fromAgeYears(double? ageYears) {
+    if (ageYears == null ||
+        !ageYears.isFinite ||
+        ageYears < 10.0 ||
+        ageYears > 120.0) {
+      return null;
+    }
+    if (ageYears < 14.0) return AgeBracket.earlyPuberty;
+    if (ageYears < 18.0) return AgeBracket.lateAdolescence;
+    if (ageYears < 26.0) return AgeBracket.youngAdult;
+    if (ageYears < 40.0) return AgeBracket.primeAdult;
+    if (ageYears < 60.0) return AgeBracket.midlife;
+    if (ageYears < 75.0) return AgeBracket.olderAdult;
+    return AgeBracket.advancedAge;
+  }
+}
+
+
 class DosageTiers {
   const DosageTiers({
     required this.unit,

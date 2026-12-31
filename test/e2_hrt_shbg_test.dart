@@ -617,5 +617,82 @@ void main() {
         );
       },
     );
+
+    test(
+      'developmental age modulates SHBG across lifespan (elevated in early puberty & older age, plateau 18–35 yr) unless baselineShbgNmolL overrides',
+      () {
+        final e2 = _makeOralSublingualE2();
+        final drugs = {e2.drugId: e2};
+        final doses = [
+          for (var day = 0; day < 21; day++)
+            DoseRecord(
+              doseId: 'age_e2_$day',
+              drugId: 'hrt_e2',
+              doseAmount: 2.0,
+              timestamp: 1000.0 + day * 24.0,
+              route: 'oral',
+            ),
+        ];
+        final nowH = 1000.0 + 20 * 24.0 + 8.0;
+        final e2Sim = simulatePk(
+          doses: doses,
+          drugsById: drugs,
+          weightKg: 65.0,
+        ).first;
+
+        final predAdult = predictE2HrtShbg(
+          doses: doses,
+          drugsById: drugs,
+          e2Simulation: e2Sim,
+          physiology: const UserPhysiology(
+            weightKg: 65.0,
+            ageBracket: AgeBracket.primeAdult,
+          ),
+          nowH: nowH,
+        )!;
+        final predPuberty = predictE2HrtShbg(
+          doses: doses,
+          drugsById: drugs,
+          e2Simulation: e2Sim,
+          physiology: const UserPhysiology(
+            weightKg: 65.0,
+            ageBracket: AgeBracket.earlyPuberty,
+          ),
+          nowH: nowH,
+        )!;
+        final predOlder = predictE2HrtShbg(
+          doses: doses,
+          drugsById: drugs,
+          e2Simulation: e2Sim,
+          physiology: const UserPhysiology(
+            weightKg: 65.0,
+            ageBracket: AgeBracket.olderAdult,
+          ),
+          nowH: nowH,
+        )!;
+        final predCustomBase = predictE2HrtShbg(
+          doses: doses,
+          drugsById: drugs,
+          e2Simulation: e2Sim,
+          physiology: const UserPhysiology(
+            weightKg: 65.0,
+            ageBracket: AgeBracket.olderAdult,
+            baselineShbgNmolL: 50.0,
+          ),
+          nowH: nowH,
+        )!;
+
+        expect(predAdult.ageShbgFactor, closeTo(1.0, 1e-9));
+        expect(predPuberty.ageShbgFactor, greaterThan(1.30));
+        expect(predOlder.ageShbgFactor, greaterThan(1.25));
+        expect(predPuberty.currentShbgNmolL, greaterThan(predAdult.currentShbgNmolL));
+        expect(predOlder.currentShbgNmolL, greaterThan(predAdult.currentShbgNmolL));
+        expect(predOlder.currentFreeE2Percent, lessThan(predAdult.currentFreeE2Percent));
+
+        // Explicit baseline SHBG overrides both age and adiposity baseline factors.
+        expect(predCustomBase.ageShbgFactor, closeTo(1.0, 1e-9));
+        expect(predCustomBase.baselineShbgNmolL, closeTo(50.0, 1e-9));
+      },
+    );
   });
 }
