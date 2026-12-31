@@ -28,6 +28,15 @@ const Map<DoseSeverityTier, String> kDoseTierColors = {
   DoseSeverityTier.danger: '#DC2626',
 };
 
+/// Fallback tiers for records that carry no dataset `dosage_tiers`.
+///
+/// The dataset (ValenceDrugDataList) is the single source of truth and
+/// always wins in [getDosageTiers]; entries here must mirror the dataset
+/// values for the same drug so the fallback can never contradict it
+/// (gabapentin / pregabalin / risperidone / tramadol / diphenhydramine
+/// were re-synced to the dataset, including scope and single-dose caps —
+/// the old pregabalin row, for example, stated daily totals where the
+/// dataset states per-dose tiers at half the values).
 const Map<String, DosageTiers> _kCuratedDosageTiers = {
   'journal_dextromethorphan': DosageTiers(
     unit: 'mg',
@@ -158,9 +167,12 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
   'journal_tramadol': DosageTiers(
     unit: 'mg',
     light: 50,
-    common: 150,
-    strong: 250,
-    danger: 350,
+    common: 100,
+    strong: 200,
+    danger: 400,
+    maxDaily: 400,
+    maxSingle: 100,
+    dangerSingle: 400,
   ),
   'journal_methadone': DosageTiers(
     unit: 'mg',
@@ -241,10 +253,13 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
   ),
   'journal_pregabalin': DosageTiers(
     unit: 'mg',
-    light: 150,
-    common: 300,
-    strong: 600,
-    danger: 900,
+    light: 75,
+    common: 150,
+    strong: 300,
+    danger: 600,
+    maxDaily: 600,
+    maxSingle: 300,
+    dangerSingle: 600,
   ),
   'journal_ghb': DosageTiers(
     unit: 'g',
@@ -262,10 +277,13 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
   ),
   'journal_diphenhydramine': DosageTiers(
     unit: 'mg',
-    light: 50,
-    common: 150,
-    strong: 300,
-    danger: 500,
+    light: 25,
+    common: 50,
+    strong: 150,
+    danger: 300,
+    maxDaily: 300,
+    maxSingle: 50,
+    dangerSingle: 300,
   ),
   'journal_nicotine': DosageTiers(
     unit: 'mg',
@@ -427,7 +445,10 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     light: 300,
     common: 600,
     strong: 1200,
-    danger: 2400,
+    danger: 3600,
+    maxDaily: 3600,
+    maxSingle: 1200,
+    dangerSingle: 3600,
   ),
   // Antipsychotics
   'journal_aripiprazole': DosageTiers(
@@ -456,7 +477,11 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     light: 1,
     common: 3,
     strong: 6,
-    danger: 12,
+    danger: 24,
+    maxDaily: 16,
+    scope: 'daily',
+    maxSingle: 16,
+    dangerSingle: 24,
   ),
   'journal_haloperidol': DosageTiers(
     unit: 'mg',
@@ -700,6 +725,13 @@ DosageTiers? getDosageTiers(DrugRecord? drug, [String? route]) {
           maxDaily: dt.maxDaily != null
               ? _toPrecision3(dt.maxDaily! * scale)
               : null,
+          scope: dt.scope,
+          maxSingle: dt.maxSingle != null
+              ? _toPrecision3(dt.maxSingle! * scale)
+              : null,
+          dangerSingle: dt.dangerSingle != null
+              ? _toPrecision3(dt.dangerSingle! * scale)
+              : null,
           source: dt.source,
           estimated: dt.estimated,
         );
@@ -726,6 +758,18 @@ DosageTiers? getDosageTiers(DrugRecord? drug, [String? route]) {
       common: _toPrecision3(curated.common * scale),
       strong: _toPrecision3(curated.strong * scale),
       danger: _toPrecision3(curated.danger * scale),
+      maxDaily: curated.maxDaily != null
+          ? _toPrecision3(curated.maxDaily! * scale)
+          : null,
+      scope: curated.scope,
+      maxSingle: curated.maxSingle != null
+          ? _toPrecision3(curated.maxSingle! * scale)
+          : null,
+      dangerSingle: curated.dangerSingle != null
+          ? _toPrecision3(curated.dangerSingle! * scale)
+          : null,
+      source: curated.source,
+      estimated: curated.estimated,
     );
   }
 

@@ -43,6 +43,7 @@ class DrugConcentrationPoint {
     this.ci68Low,
     this.ci68High,
     this.betaTargetUnreachable = false,
+    this.halfLifeApparent = false,
   });
 
   final String drugName;
@@ -69,6 +70,11 @@ class DrugConcentrationPoint {
   /// Diagnostic propagated from the simulation: a two-compartment kernel
   /// degraded to one compartment because `k21 <= betaTarget`.
   final bool betaTargetUnreachable;
+
+  /// Diagnostic propagated from the simulation: a contributing dose used an
+  /// apparent (flip-flop / release-limited) half-life, excluded from
+  /// clearance calibration (see `SimulationOutput.halfLifeApparent`).
+  final bool halfLifeApparent;
 
   bool get hasCalibration => calibrated != null;
   double get effective => calibrated ?? predicted;
@@ -203,6 +209,12 @@ class PharmacologicalSnapshot {
   bool get anyBetaTargetUnreachable =>
       concentrations.any((c) => c.betaTargetUnreachable);
 
+  /// True when any concentration curve rests on an apparent
+  /// (release-limited) half-life that clearance calibration must not treat
+  /// as systemic elimination.
+  bool get anyHalfLifeApparent =>
+      concentrations.any((c) => c.halfLifeApparent);
+
   /// True when any calibrated concentration lacks an uncertainty band
   /// (deterministic point-ratio calibration): its point estimate must not be
   /// presented with a zero-width "certainty" interval.
@@ -314,6 +326,7 @@ PharmacologicalSnapshot buildPharmacologicalSnapshotAt({
           ci68Low: ciAt(band?.ci68Low ?? const []),
           ci68High: ciAt(band?.ci68High ?? const []),
           betaTargetUnreachable: r.betaTargetUnreachable,
+          halfLifeApparent: r.halfLifeApparent,
         );
       }(),
   ];

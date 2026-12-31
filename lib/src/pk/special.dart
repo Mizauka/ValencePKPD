@@ -10,6 +10,7 @@ double biExponentialAmount(
   double molarFactor, {
   double weightKg = 60.0,
   double alloFactor = 1.0,
+  bool halfLifeApparent = false,
 }) {
   if (tau < 0 || doseMg <= 0) return 0;
   final safeWeight = weightKg.isFinite && weightKg > 0 ? weightKg : 60.0;
@@ -22,7 +23,12 @@ double biExponentialAmount(
   final baseBeta =
       parameters['beta'] ?? (hl > 0 ? math.ln2 / hl : math.ln2 / 43.9);
   final alpha = baseAlpha * safeAllo;
-  final beta = baseBeta * safeAllo;
+  // A beta derived from an apparent (release-limited) half-life is not
+  // systemic elimination and takes no allometric clearance scaling; an
+  // explicit beta parameter remains systemic.
+  final beta =
+      baseBeta *
+      ((halfLifeApparent && parameters['beta'] == null) ? 1.0 : safeAllo);
 
   var wFast = parameters['w_fast'] ?? 5.2786;
   final double wSlow;
