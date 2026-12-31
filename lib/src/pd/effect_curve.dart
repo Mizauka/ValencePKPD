@@ -45,7 +45,7 @@ double evalHillEffect(
       ec50 <= 1e-9) {
     return 0.0;
   }
-  final r = receptorR.clamp(0.05, 1.0);
+  final r = receptorR.clamp(0.01, 1.0);
   final ec50Eff = ec50 / r;
   final ratio = concentration / ec50Eff;
   final rn = math.pow(ratio, hillN).toDouble();
@@ -64,7 +64,7 @@ double applyHillEc50Tolerance(
   final e = rawEffect.clamp(0.0, 1.0);
   if (e <= 1e-9) return 0.0;
   if (e >= 1.0 - 1e-9) return 1.0;
-  final r = receptorR.clamp(0.05, 1.0);
+  final r = receptorR.clamp(0.01, 1.0);
   if (r >= 1.0 - 1e-6) return e;
   final rn = math.pow(r, hillN).toDouble();
   final num = rn * e;
@@ -288,9 +288,9 @@ class EffectSeries {
   /// Interpolates receptor sensitivity `R(t)` at [t] (defaults to `1.0`).
   double interpolateReceptorR(double t) {
     if (timeH.isEmpty || receptorR.isEmpty) return 1.0;
-    if (t <= timeH.first) return receptorR.first.clamp(0.05, 1.0);
-    if (t >= timeH.last) return receptorR.last.clamp(0.05, 1.0);
-    return _interp(timeH, receptorR, t).clamp(0.05, 1.0);
+    if (t <= timeH.first) return receptorR.first.clamp(0.01, 1.0);
+    if (t >= timeH.last) return receptorR.last.clamp(0.01, 1.0);
+    return _interp(timeH, receptorR, t).clamp(0.01, 1.0);
   }
 
   /// Interpolates secondary target occupancy (e.g. SNRI NET occupancy) at [t].
@@ -1590,8 +1590,8 @@ List<EffectSeries> buildTargetEffectChartSeries(
           sumU += moietyU;
         }
         final r = sharedTol != null
-            ? sharedTol.interpolateReceptorR(t).clamp(0.05, 1.0)
-            : minR.clamp(0.05, 1.0);
+            ? sharedTol.interpolateReceptorR(t).clamp(0.01, 1.0)
+            : minR.clamp(0.01, 1.0);
         drive[i] = sumU;
         rVals[i] = r;
         if (sumU <= 1e-9) {

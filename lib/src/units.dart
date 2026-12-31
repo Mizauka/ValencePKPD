@@ -15,52 +15,206 @@ String normalizeDoseUnitKey(String unit) =>
 String normalizeUnitKey(String unit) =>
     unit.trim().toLowerCase().replaceAll('μ', 'µ');
 
+/// Dose-unit conversion, strict by design.
+///
+/// [doseToMg] / [mgToDoseUnit] throw [ArgumentError] for any unit they
+/// cannot convert exactly, instead of the historical silent fallback that
+/// treated every unknown unit (`µg/h`, `IU`, `seeds`, a typo, ...) as `mg`
+/// and mis-scaled doses by orders of magnitude. Callers that must degrade
+/// gracefully on dataset units without a mass equivalent use
+/// [tryDoseToMg] / [tryMgToDoseUnit] and handle the `null` explicitly.
+///
+/// Recognized units:
+/// - mass: `mg` (incl. qualified forms such as `mg THC`, `mg extract`),
+///   `g`, `kg`, `µg`/`ug`/`mcg`, `ng`, `pg`;
+/// - volume: `mL`, `L` (via `densityGPerMl`);
+/// - weight-normalized: `mg/kg`, `µg/kg`, `g/kg` (via `weightKg`);
+/// - daily totals: `mg/day`, `µg/day`, `g/day` (and `/d` spellings).
+///   These convert to the mass **per day**; the result is a daily total,
+///   not a single dose, and must not be fed to a single-dose model as-is;
+/// - rates: `µg/h`, `mg/h` (and `/hr`, `/hour` spellings). A rate is not
+///   an amount: conversion requires `durationH` (e.g. patch wear time)
+///   and throws without it;
+/// - `IU`: an activity unit with no universal mass equivalent. Conversion
+///   requires the drug-specific `iuPotencyMgPerIu` (mg per IU, e.g. from
+///   `parameters['iu_potency_mg_per_iu']`) and throws without it.
+double? _doseUnitMgFactor(
+  String unit, {
+  required double densityGPerMl,
+  required double weightKg,
+  double? iuPotencyMgPerIu,
+  double? durationH,
+}) {
+  final u = normalizeDoseUnitKey(unit);
+  // Qualified mass units name the moiety/extract being weighed
+  // (`mg THC`, `mg DMT`, `mg extract`); the mass itself is still mg.
+  if (u == 'mg' || u.startsWith('mg ')) return 1.0;
+  if (u == 'g' || u.startsWith('g ')) return 1000.0;
+  if (u == 'kg') return 1000000.0;
+  if (u == 'µg' || u == 'ug' || u == 'mcg' || u.startsWith('µg ')) {
+    return 0.001;
+  }
+  if (u == 'ng') return 0.000001;
+  if (u == 'pg') return 0.000000001;
+  if (u == 'ml' || u == 'l') {
+    if (!densityGPerMl.isFinite || densityGPerMl <= 0) return null;
+    return (u == 'ml' ? 1.0 : 1000.0) * densityGPerMl * 1000.0;
+  }
+  if (u == 'iu' || u == 'i.u.') {
+    if (iuPotencyMgPerIu == null ||
+        !iuPotencyMgPerIu.isFinite ||
+        iuPotencyMgPerIu <= 0) {
+      return null;
+    }
+    return iuPotencyMgPerIu;
+  }
+  final slash = u.indexOf('/');
+  if (slash > 0) {
+    final numerator = u.substring(0, slash).trim();
+    final denominator = u.substring(slash + 1).trim();
+    final massFactor = _doseUnitMgFactor(
+      numerator,
+      densityGPerMl: densityGPerMl,
+      weightKg: weightKg,
+      iuPotencyMgPerIu: iuPotencyMgPerIu,
+    );
+    if (massFactor == null) return null;
+    switch (denominator) {
+      case 'kg':
+      case 'kg/day':
+      case 'kg/d':
+        if (!weightKg.isFinite || weightKg <= 0) return null;
+        return massFactor * weightKg;
+      case 'd':
+      case 'day':
+        // Daily total: mg per day (see doc comment above).
+        return massFactor;
+      case 'h':
+      case 'hr':
+      case 'hour':
+        if (durationH == null || !durationH.isFinite || durationH <= 0) {
+          return null;
+        }
+        return massFactor * durationH;
+      default:
+        return null;
+    }
+  }
+  return null;
+}
+
+String _doseUnitErrorMessage(String unit) {
+  final u = normalizeDoseUnitKey(unit);
+  if (u == 'iu' || u == 'i.u.') {
+    return 'IU has no universal mass equivalent; supply the drug-specific '
+        'iuPotencyMgPerIu (mg per IU) to convert "$unit".';
+  }
+  if (u.endsWith('/h') || u.endsWith('/hr') || u.endsWith('/hour')) {
+    return '"$unit" is a delivery rate, not an amount; supply durationH '
+        '(e.g. patch wear time) to convert it to a mass.';
+  }
+  if (u.isEmpty) return 'Dose unit must not be empty.';
+  return 'Unrecognized dose unit "$unit"; refusing to assume mg.';
+}
+
+/// Converts [amount] in [unit] to mg. Throws [ArgumentError] when the
+/// unit is unknown or needs context that was not supplied (IU potency,
+/// rate duration, body weight, density). See the section doc above.
 double doseToMg(
   double amount,
   String unit, {
   double densityGPerMl = 1.0,
   double weightKg = 60.0,
+  double? iuPotencyMgPerIu,
+  double? durationH,
 }) {
-  final u = normalizeDoseUnitKey(unit);
-  if (u == 'mg/kg' || u.startsWith('mg/kg ')) return amount * weightKg;
-  if (u == 'µg/kg' || u == 'ug/kg' || u == 'mcg/kg') {
-    return (amount * weightKg) / 1000.0;
+  final factor = _doseUnitMgFactor(
+    unit,
+    densityGPerMl: densityGPerMl,
+    weightKg: weightKg,
+    iuPotencyMgPerIu: iuPotencyMgPerIu,
+    durationH: durationH,
+  );
+  if (factor == null) {
+    throw ArgumentError.value(unit, 'unit', _doseUnitErrorMessage(unit));
   }
-  if (u == 'µg/d' || u == 'ug/d' || u == 'µg/day' || u == 'ug/day') {
-    return amount / 1000.0;
-  }
-  if (u == 'g') return amount * 1000.0;
-  if (u == 'mg' || u.startsWith('mg ')) return amount;
-  if (u == 'µg' || u == 'ug' || u == 'mcg') return amount / 1000.0;
-  if (u == 'ng') return amount / 1000000.0;
-  if (u == 'pg') return amount / 1000000000.0;
-  if (u == 'ml') return amount * densityGPerMl * 1000.0;
-  return amount;
+  return amount * factor;
 }
 
+/// Non-throwing [doseToMg]: `null` when the unit cannot be converted
+/// with the context supplied.
+double? tryDoseToMg(
+  double amount,
+  String unit, {
+  double densityGPerMl = 1.0,
+  double weightKg = 60.0,
+  double? iuPotencyMgPerIu,
+  double? durationH,
+}) {
+  final factor = _doseUnitMgFactor(
+    unit,
+    densityGPerMl: densityGPerMl,
+    weightKg: weightKg,
+    iuPotencyMgPerIu: iuPotencyMgPerIu,
+    durationH: durationH,
+  );
+  return factor == null ? null : amount * factor;
+}
+
+/// Converts [amountMg] mg into [unit]; the exact inverse of [doseToMg],
+/// with the same strictness (unknown / context-less units throw).
 double mgToDoseUnit(
   double amountMg,
   String unit, {
   double densityGPerMl = 1.0,
   double weightKg = 60.0,
+  double? iuPotencyMgPerIu,
+  double? durationH,
 }) {
+  final factor = _doseUnitMgFactor(
+    unit,
+    densityGPerMl: densityGPerMl,
+    weightKg: weightKg,
+    iuPotencyMgPerIu: iuPotencyMgPerIu,
+    durationH: durationH,
+  );
+  if (factor == null || factor <= 0) {
+    throw ArgumentError.value(unit, 'unit', _doseUnitErrorMessage(unit));
+  }
+  return amountMg / factor;
+}
+
+/// Non-throwing [mgToDoseUnit]: `null` when the unit cannot be converted
+/// with the context supplied.
+double? tryMgToDoseUnit(
+  double amountMg,
+  String unit, {
+  double densityGPerMl = 1.0,
+  double weightKg = 60.0,
+  double? iuPotencyMgPerIu,
+  double? durationH,
+}) {
+  final factor = _doseUnitMgFactor(
+    unit,
+    densityGPerMl: densityGPerMl,
+    weightKg: weightKg,
+    iuPotencyMgPerIu: iuPotencyMgPerIu,
+    durationH: durationH,
+  );
+  return (factor == null || factor <= 0) ? null : amountMg / factor;
+}
+
+/// True when [unit] is a delivery-rate unit (`µg/h`, `mg/hr`, ...) that
+/// needs a duration context to become an amount.
+bool isDoseRateUnit(String unit) {
   final u = normalizeDoseUnitKey(unit);
-  if (u == 'mg/kg' || u.startsWith('mg/kg ')) {
-    return weightKg > 0 ? amountMg / weightKg : amountMg;
-  }
-  if (u == 'µg/kg' || u == 'ug/kg' || u == 'mcg/kg') {
-    return weightKg > 0 ? (amountMg * 1000.0) / weightKg : amountMg * 1000.0;
-  }
-  if (u == 'µg/d' || u == 'ug/d' || u == 'µg/day' || u == 'ug/day') {
-    return amountMg * 1000.0;
-  }
-  if (u == 'g') return amountMg / 1000.0;
-  if (u == 'mg' || u.startsWith('mg ')) return amountMg;
-  if (u == 'µg' || u == 'ug' || u == 'mcg') return amountMg * 1000.0;
-  if (u == 'ng') return amountMg * 1000000.0;
-  if (u == 'pg') return amountMg * 1000000000.0;
-  if (u == 'ml') return amountMg / (densityGPerMl * 1000.0);
-  return amountMg;
+  return u.endsWith('/h') || u.endsWith('/hr') || u.endsWith('/hour');
+}
+
+/// True when [unit] is a daily-total unit (`mg/day`, `µg/d`, ...).
+bool isDailyDoseUnit(String unit) {
+  final u = normalizeDoseUnitKey(unit);
+  return u.endsWith('/d') || u.endsWith('/day');
 }
 
 /// Returns `true` when [unit] is a molar concentration unit (`pmol/L`,

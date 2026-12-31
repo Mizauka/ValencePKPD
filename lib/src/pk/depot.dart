@@ -13,6 +13,14 @@ double analytic3CompartmentCascade(
   double k3,
 ) => stable3StepAmount(tau, doseMg, f, k1, k2, k3);
 
+/// Elimination rate implied by a stated half-life, or null. Direct
+/// depot APIs must not fall to the 0.41/0.041 defaults when the record
+/// states `half_life` but no explicit clearance rate.
+double? _keFromHalfLife(Map<String, double> parameters) {
+  final hl = parameters['half_life'];
+  return (hl != null && hl.isFinite && hl > 0) ? math.ln2 / hl : null;
+}
+
 double depotInjectionAmount(
   double tau,
   double doseMg,
@@ -30,6 +38,7 @@ double depotInjectionAmount(
       k3Override ??
       parameters['depot_clearance'] ??
       parameters['k_clear'] ??
+      _keFromHalfLife(parameters) ??
       0.041;
 
   final f = formationFrac * molarFactor;
@@ -50,7 +59,11 @@ double depotOralAmount(
   final ka = parameters['oral_ka'] ?? parameters['ka'] ?? 0.32;
   final k2 = parameters['oral_k2'] ?? 0.0;
   final k3 =
-      k3Override ?? parameters['oral_ke'] ?? parameters['k_clear'] ?? 0.41;
+      k3Override ??
+      parameters['oral_ke'] ??
+      parameters['k_clear'] ??
+      _keFromHalfLife(parameters) ??
+      0.41;
   final oralBio =
       parameters['oral_bioavailability'] ??
       parameters['bioavailability'] ??

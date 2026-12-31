@@ -260,6 +260,58 @@ enum BodyCompositionScalingMode {
   }
 }
 
+/// Basis (definition) of a stated `volume_of_distribution` value
+/// (dataset `vd_basis`, drug-level or per-route in `route_params`).
+///
+/// The engine's concentration formula is `C = F_route * Dose / Vd_true`,
+/// where the amount kernels already carry the route bioavailability `F`.
+/// The basis decides whether the stated value may be used as `Vd_true`
+/// directly:
+///
+/// - [vss] steady-state volume, [vz] terminal-phase volume, [v1] central
+///   volume: all are *true* (F-free) volumes. They differ from each other
+///   in a multi-compartment system (`V1 < Vss < Vz`), but the engine has
+///   no peripheral-volume split to convert between them, so they are used
+///   as stated and the basis is retained for display/diagnostics. Using
+///   `Vz`/`Vss` as a one-compartment `Vd` understates the early peak;
+///   that is a data-modelling caveat, not something to "correct" blindly.
+/// - [vdOverF] apparent volume `Vd/F` from extravascular (usually oral)
+///   data: the stated value already has the study route's `F` folded in.
+///   Using it as `Vd_true` while the kernel also multiplies by `F_route`
+///   would count `F` twice (`C = F*Dose/(Vd/F) = F^2*Dose/Vd`). The
+///   engine therefore restores `Vd_true = (Vd/F) * F_study`, where
+///   `F_study` is the drug-level `bioavailability` parameter, so that
+///   `C = F_route*Dose/Vd_true` and, on the study route itself,
+///   `C = Dose/(Vd/F)` exactly as the source data imply.
+/// - No `vd_basis` field (all current dataset entries): behaviour is
+///   exactly as before — the stated value is used as `Vd_true`.
+enum VdBasis {
+  vss('vss'),
+  vz('vz'),
+  v1('v1'),
+  vdOverF('vd_over_f');
+
+  const VdBasis(this.id);
+  final String id;
+
+  static VdBasis? tryFromId(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return null;
+    return switch (raw.trim().toLowerCase().replaceAll('-', '_')) {
+      'vss' || 'v_ss' || 'steady_state' => VdBasis.vss,
+      'vz' || 'v_z' || 'terminal' || 'v_beta' || 'vbeta' => VdBasis.vz,
+      'v1' || 'v_1' || 'vc' || 'v_c' || 'central' => VdBasis.v1,
+      'vd_over_f' ||
+      'vd/f' ||
+      'v_over_f' ||
+      'v/f' ||
+      'apparent' ||
+      'vd_apparent' =>
+        VdBasis.vdOverF,
+      _ => null,
+    };
+  }
+}
+
 /// Objective human developmental & pharmacokinetic age brackets (§10.10, §20.11).
 ///
 /// Boundaries align with established developmental physiology and clinical
@@ -630,6 +682,17 @@ class ActiveMetaboliteSpec {
     );
   }
 
+  ActiveMetaboliteSpec copyWith({double? halfLife}) => ActiveMetaboliteSpec(
+    name: name,
+    zhName: zhName,
+    formationFrac: formationFrac,
+    halfLife: halfLife ?? this.halfLife,
+    volumeOfDistribution: volumeOfDistribution,
+    molecularWeight: molecularWeight,
+    potencyRatio: potencyRatio,
+    ddiClass: ddiClass,
+  );
+
   Map<String, dynamic> toJson() => {
     'name': name,
     if (zhName != null && zhName!.isNotEmpty) 'zh_name': zhName,
@@ -667,6 +730,9 @@ class DrugRecord {
     this.allometricWeight = false,
     this.trackedOnly = false,
     this.estimatedPk = false,
+    this.estimatedPkParameters = const {},
+    this.vdBasis,
+    this.routeVdBasis = const {},
     this.halfLifeApparent = false,
     this.routeHalfLifeApparent = const {},
     required this.parameters,
@@ -719,7 +785,64 @@ class DrugRecord {
   final bool isParent;
   final bool allometricWeight;
   final bool trackedOnly;
+
+  /// True when any PK parameter is estimated rather than measured:
+  /// either the legacy blanket `estimated_pk: true`, or a non-empty
+  /// per-parameter declaration (see [estimatedPkParameters]).
   final bool estimatedPk;
+
+  /// Per-parameter estimated flags (`estimated_pk: {"half_life": true}`,
+  /// `estimated_pk: ["half_life"]`, or top-level `estimated_parameters`).
+  /// The legacy blanket form is represented by the single entry `'*'`,
+  /// meaning every parameter is estimated. Empty when nothing is
+  /// declared estimated.
+  final Set<String> estimatedPkParameters;
+
+  /// Basis of `parameters['volume_of_distribution']` (see [VdBasis]);
+  /// null when the dataset states none (legacy behaviour).
+  final VdBasis? vdBasis;
+
+  /// Per-route `vd_basis` overrides from `route_params.<route>.vd_basis`
+  /// (route keys lowercased). Only routes that explicitly carry the
+  /// field appear here.
+  final Map<String, VdBasis> routeVdBasis;
+
+  /// Whether PK parameter [name] is declared estimated (blanket `'*'`
+  /// covers every parameter).
+  bool isPkParameterEstimated(String name) =>
+      estimatedPkParameters.contains('*') ||
+      estimatedPkParameters.contains(name);
+
+  /// The [VdBasis] in effect for [route] (explicit per-route value wins,
+  /// else the drug-level [vdBasis]).
+  VdBasis? vdBasisForRoute(String? route) {
+    final r = (route ?? '').trim().toLowerCase();
+    if (r.isNotEmpty) {
+      final explicit = routeVdBasis[r];
+      if (explicit != null) return explicit;
+    }
+    return vdBasis;
+  }
+
+  /// True (F-free) volume of distribution in L/kg for [route], restoring
+  /// `Vd = (Vd/F) * F_study` when the stated value is apparent
+  /// ([VdBasis.vdOverF]); every other basis (and no basis) returns the
+  /// stated value unchanged. `F_study` is the drug-level
+  /// `bioavailability` parameter (the route the apparent value was
+  /// measured on), *not* the dosing route's F, so the kernel's own
+  /// `F_route` factor is never double-counted. Returns null when no
+  /// positive stated Vd exists.
+  double? effectiveVdPerKg({String? route}) {
+    final stated =
+        parameters['volume_of_distribution'] ?? parameters['vd_per_kg'];
+    if (stated == null || !stated.isFinite || stated <= 0) return null;
+    if (vdBasisForRoute(route) != VdBasis.vdOverF) return stated;
+    final rawF = parameters['bioavailability'];
+    final fStudy = (rawF != null && rawF.isFinite && rawF > 0)
+        ? rawF.clamp(0.0, 1.0)
+        : 1.0;
+    return stated * fStudy;
+  }
 
   /// True when `parameters.half_life` is an *apparent* (flip-flop /
   /// release-limited) terminal half-life — e.g. a long-acting depot
@@ -925,6 +1048,7 @@ class DrugRecord {
 
     Map<String, Map<String, double>>? routeParams;
     final routeHalfLifeApparent = <String, bool>{};
+    final routeVdBasis = <String, VdBasis>{};
     if (raw['route_params'] is Map) {
       routeParams = {};
       (raw['route_params'] as Map).forEach((k, v) {
@@ -936,6 +1060,16 @@ class DrugRecord {
             } else if (strict) {
               throw FormatException(
                 'DrugRecord("$drugId") route_params["$k"] "half_life_apparent" must be a bool (got $flag)',
+              );
+            }
+          }
+          if (v.containsKey('vd_basis') && v['vd_basis'] != null) {
+            final parsedBasis = VdBasis.tryFromId(v['vd_basis'].toString());
+            if (parsedBasis != null) {
+              routeVdBasis[k.toString().toLowerCase()] = parsedBasis;
+            } else if (strict) {
+              throw FormatException(
+                'DrugRecord("$drugId") route_params["$k"] has unknown vd_basis: "${v['vd_basis']}"',
               );
             }
           }
@@ -1068,6 +1202,77 @@ class DrugRecord {
       }
     }
 
+    // vd_basis: top-level field, with a parameters-nested fallback
+    // (`parameters: {"vd_basis": "vd_over_f", ...}`).
+    VdBasis? vdBasis;
+    final rawVdBasis =
+        raw['vd_basis'] ??
+        (rawParams is Map ? rawParams['vd_basis'] : null);
+    if (rawVdBasis != null) {
+      vdBasis = VdBasis.tryFromId(rawVdBasis.toString());
+      if (vdBasis == null && strict) {
+        throw FormatException(
+          'DrugRecord("$drugId") has unknown vd_basis: "$rawVdBasis"',
+        );
+      }
+    }
+
+    // estimated_pk: legacy blanket bool, or per-parameter declaration as
+    // a map (`{"half_life": true, "ka": false}`), a list of parameter
+    // names (`["half_life", "ka"]`), or a nested
+    // `{"parameters": [...]}` / `{"estimated_parameters": [...]}`.
+    // Top-level `estimated_parameters` / `estimated_pk_parameters`
+    // (list or map) are accepted as aliases. The blanket form is kept
+    // as the `'*'` entry so [DrugRecord.isPkParameterEstimated] and
+    // round-tripping stay unambiguous.
+    final estimatedPkParameters = <String>{};
+    void collectEstimated(dynamic value, String field) {
+      if (value == null || value == false) return;
+      if (value == true) {
+        estimatedPkParameters.add('*');
+        return;
+      }
+      if (value is List) {
+        for (final entry in value) {
+          if (entry is String && entry.trim().isNotEmpty) {
+            estimatedPkParameters.add(entry.trim());
+          } else if (strict) {
+            throw FormatException(
+              'DrugRecord("$drugId") "$field" entries must be non-empty strings',
+            );
+          }
+        }
+        return;
+      }
+      if (value is Map) {
+        value.forEach((k, v) {
+          final key = k.toString().trim();
+          if (key == 'parameters' || key == 'estimated_parameters') {
+            collectEstimated(v, field);
+          } else if (v == true && key.isNotEmpty) {
+            estimatedPkParameters.add(key);
+          } else if (v != false && strict) {
+            throw FormatException(
+              'DrugRecord("$drugId") "$field"["$key"] must be a bool',
+            );
+          }
+        });
+        return;
+      }
+      if (strict) {
+        throw FormatException(
+          'DrugRecord("$drugId") "$field" must be a bool, list, or map',
+        );
+      }
+    }
+
+    collectEstimated(raw['estimated_pk'], 'estimated_pk');
+    collectEstimated(raw['estimated_parameters'], 'estimated_parameters');
+    collectEstimated(
+      raw['estimated_pk_parameters'],
+      'estimated_pk_parameters',
+    );
+
     final secondaryDdiClasses = <String>[];
     final rawSecondary = raw['secondary_ddi_classes'];
     if (rawSecondary != null) {
@@ -1145,7 +1350,10 @@ class DrugRecord {
       isParent: raw['is_parent'] == true,
       allometricWeight: raw['allometric_weight'] == true,
       trackedOnly: trackedOnly,
-      estimatedPk: raw['estimated_pk'] == true,
+      estimatedPk: estimatedPkParameters.isNotEmpty,
+      estimatedPkParameters: Set.unmodifiable(estimatedPkParameters),
+      vdBasis: vdBasis,
+      routeVdBasis: Map.unmodifiable(routeVdBasis),
       halfLifeApparent: halfLifeApparent,
       routeHalfLifeApparent: Map.unmodifiable(routeHalfLifeApparent),
       parameters: params,
@@ -1196,12 +1404,20 @@ class DrugRecord {
     if (isParent) 'is_parent': true,
     if (allometricWeight) 'allometric_weight': true,
     if (trackedOnly) 'tracked_only': true,
-    if (estimatedPk) 'estimated_pk': true,
+    if (estimatedPkParameters.contains('*'))
+      'estimated_pk': true
+    else if (estimatedPkParameters.isNotEmpty)
+      'estimated_pk': {
+        for (final name in estimatedPkParameters) name: true,
+      },
+    if (vdBasis != null) 'vd_basis': vdBasis!.id,
     'parameters': {
       ...parameters,
       if (halfLifeApparent) 'half_life_apparent': true,
     },
-    if (routeParams != null || routeHalfLifeApparent.isNotEmpty)
+    if (routeParams != null ||
+        routeHalfLifeApparent.isNotEmpty ||
+        routeVdBasis.isNotEmpty)
       'route_params': {
         for (final entry in (routeParams ?? const {}).entries)
           entry.key: {
@@ -1210,10 +1426,20 @@ class DrugRecord {
               'half_life_apparent': true,
             if (routeHalfLifeApparent[entry.key] == false)
               'half_life_apparent': false,
+            if (routeVdBasis[entry.key] != null)
+              'vd_basis': routeVdBasis[entry.key]!.id,
           },
         for (final entry in routeHalfLifeApparent.entries)
           if (!(routeParams?.containsKey(entry.key) ?? false))
-            entry.key: {'half_life_apparent': entry.value},
+            entry.key: {
+              'half_life_apparent': entry.value,
+              if (routeVdBasis[entry.key] != null)
+                'vd_basis': routeVdBasis[entry.key]!.id,
+            },
+        for (final entry in routeVdBasis.entries)
+          if (!(routeParams?.containsKey(entry.key) ?? false) &&
+              !routeHalfLifeApparent.containsKey(entry.key))
+            entry.key: {'vd_basis': entry.value.id},
       },
     if (durationPhases != null)
       'duration_phases': durationPhases!.map((k, v) => MapEntry(k, v.toJson())),
@@ -1324,6 +1550,7 @@ class SimulationOutput {
     this.metaboliteConcentrations,
     this.activeMetaboliteName,
     this.betaTargetUnreachable = false,
+    this.betaTargetNearSingular = false,
     this.halfLifeApparent = false,
   });
 
@@ -1341,6 +1568,15 @@ class SimulationOutput {
   /// Consumers should surface this as a model/data-quality warning rather
   /// than treating the curve as a true two-compartment profile.
   final bool betaTargetUnreachable;
+
+  /// Diagnostic: true when any contributing two-compartment kernel sat
+  /// in the near-singular regime `betaTarget < k21 <= betaTarget / 0.9`,
+  /// where the exact derived `k10` diverges and AUC collapses. The
+  /// builder clamped the derivation (see
+  /// `TwoCompartmentParams.betaTargetNearSingular`), so the terminal
+  /// slope is slightly slower than the stated half-life; consumers
+  /// should surface this as a model/data-quality warning.
+  final bool betaTargetNearSingular;
 
   /// Diagnostic: true when any contributing dose used an apparent
   /// (flip-flop / release-limited) half-life
