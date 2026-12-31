@@ -43,6 +43,7 @@ class DrugConcentrationPoint {
     this.ci68Low,
     this.ci68High,
     this.betaTargetUnreachable = false,
+    this.betaTargetNearSingular = false,
     this.halfLifeApparent = false,
   });
 
@@ -70,6 +71,11 @@ class DrugConcentrationPoint {
   /// Diagnostic propagated from the simulation: a two-compartment kernel
   /// degraded to one compartment because `k21 <= betaTarget`.
   final bool betaTargetUnreachable;
+
+  /// Diagnostic propagated from the simulation: a two-compartment
+  /// kernel sat in the near-singular `k21`/`betaTarget` regime and its
+  /// derived `k10` was clamped.
+  final bool betaTargetNearSingular;
 
   /// Diagnostic propagated from the simulation: a contributing dose used an
   /// apparent (flip-flop / release-limited) half-life, excluded from
@@ -153,6 +159,7 @@ class DrugDoseLoadPoint {
     required this.drugName,
     this.zhName,
     required this.totalInTierUnit,
+    this.maxSingleInTierUnit = 0.0,
     required this.tierUnit,
     required this.doseCount24h,
     required this.evaluation,
@@ -161,7 +168,12 @@ class DrugDoseLoadPoint {
   final String drugId;
   final String drugName;
   final String? zhName;
+  /// 24 h cumulative amount in [tierUnit].
   final double totalInTierUnit;
+
+  /// Largest single dose within the 24 h window, in [tierUnit]
+  /// (judged against `max_single` / `danger_single`).
+  final double maxSingleInTierUnit;
   final String tierUnit;
   final int doseCount24h;
   final DoseSeverityEvaluation evaluation;
@@ -207,6 +219,11 @@ class PharmacologicalSnapshot {
   /// because `k21 <= betaTarget` (model/data-quality diagnostic).
   bool get anyBetaTargetUnreachable =>
       concentrations.any((c) => c.betaTargetUnreachable);
+
+  /// True when any concentration curve's two-compartment kernel was
+  /// near-singular (`k21` barely above `betaTarget`, `k10` clamped).
+  bool get anyBetaTargetNearSingular =>
+      concentrations.any((c) => c.betaTargetNearSingular);
 
   /// True when any concentration curve rests on an apparent
   /// (release-limited) half-life that clearance calibration must not treat
@@ -325,6 +342,7 @@ PharmacologicalSnapshot buildPharmacologicalSnapshotAt({
           ci68Low: ciAt(band?.ci68Low ?? const []),
           ci68High: ciAt(band?.ci68High ?? const []),
           betaTargetUnreachable: r.betaTargetUnreachable,
+          betaTargetNearSingular: r.betaTargetNearSingular,
           halfLifeApparent: r.halfLifeApparent,
         );
       }(),
@@ -433,7 +451,10 @@ PharmacologicalSnapshot buildPharmacologicalSnapshotAt({
     final tiers = getDosageTiers(drug, baselineRoute);
     if (tiers == null) continue;
     final density = drug.parameters['density_g_per_ml'] ?? 1.0;
+    final potency = drug.parameters['iu_potency_mg_per_iu'];
     var totalInTierUnit = 0.0;
+    var maxSingleInTierUnit = 0.0;
+    var anyConvertible = false;
     for (final d in list) {
       final routeEq = resolveRouteEquivalenceFactor(
         drug,
@@ -441,22 +462,39 @@ PharmacologicalSnapshot buildPharmacologicalSnapshotAt({
         toRoute: baselineRoute,
         weightKg: effectiveWeightKg,
       );
-      totalInTierUnit += mgToDoseUnit(
+      // Tier units without a mass equivalent (IU without potency,
+      // seeds, µg/h) cannot judge mg dose amounts; skip rather than
+      // assuming mg.
+      final single = tryMgToDoseUnit(
         d.doseAmount * routeEq,
         tiers.unit,
         densityGPerMl: density,
         weightKg: effectiveWeightKg,
+        iuPotencyMgPerIu: potency,
       );
+      if (single == null) continue;
+      anyConvertible = true;
+      totalInTierUnit += single;
+      if (single > maxSingleInTierUnit) maxSingleInTierUnit = single;
     }
+    if (!anyConvertible) continue;
     doseLoads24h.add(
       DrugDoseLoadPoint(
         drugId: drug.drugId,
         drugName: drug.name,
         zhName: drug.zhName,
         totalInTierUnit: totalInTierUnit,
+        maxSingleInTierUnit: maxSingleInTierUnit,
         tierUnit: tiers.unit,
         doseCount24h: list.length,
-        evaluation: evaluateDoseSeverity(totalInTierUnit, tiers),
+        // Scope-aware: daily tiers judge the 24 h total, single tiers
+        // judge the largest single dose; max_single/danger_single and
+        // max_daily each apply to their own quantity.
+        evaluation: evaluateDoseLoad(
+          singleAmount: maxSingleInTierUnit,
+          dailyAmount: totalInTierUnit,
+          tiers: tiers,
+        ),
       ),
     );
   }

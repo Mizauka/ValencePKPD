@@ -12,13 +12,41 @@ class DoseSeverityEvaluation {
     required this.dangerRatio,
     required this.color,
     required this.tiers,
+    this.singleTier,
+    this.dailyTier,
+    this.exceedsMaxSingle = false,
+    this.exceedsDangerSingle = false,
+    this.exceedsMaxDaily = false,
   });
 
+  /// Overall tier: the worse of the single-dose and daily judgements
+  /// that apply (see [evaluateDoseLoad]).
   final DoseSeverityTier tier;
   final int dots;
+
+  /// Worst applicable danger ratio: amount/danger on the tiers' own
+  /// scope, single/dangerSingle, or daily/maxDaily, whichever is
+  /// largest among the judgements that could be made.
   final double dangerRatio;
   final String color;
   final DosageTiers tiers;
+
+  /// Tier from the single-dose judgement alone, or null when no single
+  /// amount was supplied / no single-dose yardstick exists.
+  final DoseSeverityTier? singleTier;
+
+  /// Tier from the 24 h cumulative judgement alone, or null when no
+  /// daily amount was supplied / no daily yardstick exists.
+  final DoseSeverityTier? dailyTier;
+
+  /// Single amount reached `max_single` (maximum recommended single).
+  final bool exceedsMaxSingle;
+
+  /// Single amount reached `danger_single`.
+  final bool exceedsDangerSingle;
+
+  /// 24 h cumulative amount exceeded `max_daily`.
+  final bool exceedsMaxDaily;
 }
 
 const Map<DoseSeverityTier, String> kDoseTierColors = {
@@ -791,9 +819,24 @@ DosageTiers? getDosageTiers(DrugRecord? drug, [String? route]) {
   final density = drug.parameters['density_g_per_ml'] ?? 1.0;
 
   double commonDisplay;
+  var displayUnit = unit;
   final cm = drug.parameters['common_dose_mg'];
   if (cm != null && cm > 0) {
-    commonDisplay = mgToDoseUnit(cm, unit, densityGPerMl: density);
+    // Units without a mass equivalent (IU without potency, seeds, a
+    // µg/h rate) cannot express a mg common dose: synthesize the tiers
+    // in mg instead of throwing or silently mislabelling the amount.
+    final converted = tryMgToDoseUnit(
+      cm,
+      unit,
+      densityGPerMl: density,
+      iuPotencyMgPerIu: drug.parameters['iu_potency_mg_per_iu'],
+    );
+    if (converted != null) {
+      commonDisplay = converted;
+    } else {
+      commonDisplay = cm;
+      displayUnit = 'mg';
+    }
   } else {
     final unitLower = unit.toLowerCase().replaceAll('μ', 'µ');
     if (unitLower == 'µg' || unitLower == 'ug' || unitLower == 'mcg') {
@@ -808,7 +851,7 @@ DosageTiers? getDosageTiers(DrugRecord? drug, [String? route]) {
   }
 
   return DosageTiers(
-    unit: unit,
+    unit: displayUnit,
     light: _toPrecision3(commonDisplay * 0.5),
     common: _toPrecision3(commonDisplay),
     strong: _toPrecision3(commonDisplay * 1.75),
@@ -817,48 +860,136 @@ DosageTiers? getDosageTiers(DrugRecord? drug, [String? route]) {
   );
 }
 
+DoseSeverityTier _tierForAmount(double amt, DosageTiers tiers) {
+  if (amt >= tiers.danger) return DoseSeverityTier.danger;
+  if (amt >= tiers.strong) return DoseSeverityTier.strong;
+  if (amt >= tiers.common) return DoseSeverityTier.common;
+  return DoseSeverityTier.light;
+}
+
+DoseSeverityTier _worseTier(DoseSeverityTier a, DoseSeverityTier b) =>
+    a.index >= b.index ? a : b;
+
+double _sanitizeAmount(double? amount) =>
+    (amount != null && amount.isFinite && amount > 0) ? amount : 0.0;
+
+/// Full dose-load judgement consuming every tier field the dataset
+/// states, on its own scope:
+///
+/// - `scope: 'single'` tiers judge [singleAmount] against
+///   light/common/strong/danger; [dailyAmount] (24 h cumulative) is
+///   judged only against `max_daily` when stated.
+/// - `scope: 'daily'` tiers judge [dailyAmount] against
+///   light/common/strong/danger (and `max_daily`); [singleAmount] is
+///   judged only against `max_single` / `danger_single` when stated —
+///   a daily `common` is never treated as a single-dose yardstick.
+/// - Either scope: reaching `danger_single` is [DoseSeverityTier.danger],
+///   reaching `max_single` or exceeding `max_daily` is at least
+///   [DoseSeverityTier.strong].
+///
+/// Amounts are in `tiers.unit`. Either amount may be omitted (null/<=0)
+/// when the caller only knows one of them; the overall tier is the
+/// worse of the judgements that could be made (light when none could).
+DoseSeverityEvaluation evaluateDoseLoad({
+  double? singleAmount,
+  double? dailyAmount,
+  required DosageTiers tiers,
+}) {
+  final single = _sanitizeAmount(singleAmount);
+  final daily = _sanitizeAmount(dailyAmount);
+  final isDailyScope = tiers.scope == 'daily';
+
+  DoseSeverityTier? singleTier;
+  DoseSeverityTier? dailyTier;
+  var dangerRatio = 0.0;
+
+  if (single > 0) {
+    if (!isDailyScope) {
+      singleTier = _tierForAmount(single, tiers);
+      if (tiers.danger > 0) {
+        dangerRatio = single / tiers.danger > dangerRatio
+            ? single / tiers.danger
+            : dangerRatio;
+      }
+    }
+    final dangerSingle = tiers.dangerSingle;
+    if (dangerSingle != null && dangerSingle > 0) {
+      if (single / dangerSingle > dangerRatio) {
+        dangerRatio = single / dangerSingle;
+      }
+      if (single >= dangerSingle) {
+        singleTier = DoseSeverityTier.danger;
+      }
+    }
+    final maxSingle = tiers.maxSingle;
+    if (maxSingle != null && maxSingle > 0 && single >= maxSingle) {
+      singleTier = singleTier == null
+          ? DoseSeverityTier.strong
+          : _worseTier(singleTier, DoseSeverityTier.strong);
+    }
+  }
+
+  if (daily > 0) {
+    if (isDailyScope) {
+      dailyTier = _tierForAmount(daily, tiers);
+      if (tiers.danger > 0 && daily / tiers.danger > dangerRatio) {
+        dangerRatio = daily / tiers.danger;
+      }
+    }
+    final maxDaily = tiers.maxDaily;
+    if (maxDaily != null && maxDaily > 0) {
+      if (daily / maxDaily > dangerRatio) dangerRatio = daily / maxDaily;
+      if (daily > maxDaily) {
+        dailyTier = dailyTier == null
+            ? DoseSeverityTier.strong
+            : _worseTier(dailyTier, DoseSeverityTier.strong);
+      }
+    }
+  }
+
+  final tier = (singleTier != null && dailyTier != null)
+      ? _worseTier(singleTier, dailyTier)
+      : (singleTier ?? dailyTier ?? DoseSeverityTier.light);
+  final dots = switch (tier) {
+    DoseSeverityTier.light => 1,
+    DoseSeverityTier.common => 2,
+    DoseSeverityTier.strong => 3,
+    DoseSeverityTier.danger => (dangerRatio * 4).round().clamp(4, 999),
+  };
+  return DoseSeverityEvaluation(
+    tier: tier,
+    dots: dots,
+    dangerRatio: dangerRatio,
+    color: kDoseTierColors[tier]!,
+    tiers: tiers,
+    singleTier: singleTier,
+    dailyTier: dailyTier,
+    exceedsMaxSingle:
+        single > 0 &&
+        tiers.maxSingle != null &&
+        tiers.maxSingle! > 0 &&
+        single >= tiers.maxSingle!,
+    exceedsDangerSingle:
+        single > 0 &&
+        tiers.dangerSingle != null &&
+        tiers.dangerSingle! > 0 &&
+        single >= tiers.dangerSingle!,
+    exceedsMaxDaily:
+        daily > 0 &&
+        tiers.maxDaily != null &&
+        tiers.maxDaily! > 0 &&
+        daily > tiers.maxDaily!,
+  );
+}
+
+/// Judges one amount against [tiers] **on the tiers' own scope**: a
+/// single dose for `scope: 'single'`, a 24 h cumulative total for
+/// `scope: 'daily'`. Prefer [evaluateDoseLoad] when both a single
+/// amount and a 24 h total are known, so `max_single`/`danger_single`
+/// and `max_daily` are each applied to the right quantity.
 DoseSeverityEvaluation evaluateDoseSeverity(
   double doseInTierUnit,
   DosageTiers tiers,
-) {
-  final amt = doseInTierUnit.isFinite && doseInTierUnit > 0
-      ? doseInTierUnit
-      : 0.0;
-  final dangerRatio = tiers.danger > 0 ? amt / tiers.danger : 0.0;
-
-  if (amt >= tiers.danger) {
-    final dots = (dangerRatio * 4).round().clamp(4, 999);
-    return DoseSeverityEvaluation(
-      tier: DoseSeverityTier.danger,
-      dots: dots,
-      dangerRatio: dangerRatio,
-      color: kDoseTierColors[DoseSeverityTier.danger]!,
-      tiers: tiers,
-    );
-  }
-  if (amt >= tiers.strong) {
-    return DoseSeverityEvaluation(
-      tier: DoseSeverityTier.strong,
-      dots: 3,
-      dangerRatio: dangerRatio,
-      color: kDoseTierColors[DoseSeverityTier.strong]!,
-      tiers: tiers,
-    );
-  }
-  if (amt >= tiers.common) {
-    return DoseSeverityEvaluation(
-      tier: DoseSeverityTier.common,
-      dots: 2,
-      dangerRatio: dangerRatio,
-      color: kDoseTierColors[DoseSeverityTier.common]!,
-      tiers: tiers,
-    );
-  }
-  return DoseSeverityEvaluation(
-    tier: DoseSeverityTier.light,
-    dots: 1,
-    dangerRatio: dangerRatio,
-    color: kDoseTierColors[DoseSeverityTier.light]!,
-    tiers: tiers,
-  );
-}
+) => tiers.scope == 'daily'
+    ? evaluateDoseLoad(dailyAmount: doseInTierUnit, tiers: tiers)
+    : evaluateDoseLoad(singleAmount: doseInTierUnit, tiers: tiers);

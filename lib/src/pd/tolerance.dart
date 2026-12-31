@@ -127,7 +127,12 @@ class SubstanceToleranceState {
   double get currentReceptorR => (1.0 - currentTolerance).clamp(0.0, 1.0);
 
   /// Dynamic EC50 magnification factor: EC50_eff = EC50 / R(t).
-  double get ec50Multiplier => 1.0 / math.max(0.05, currentReceptorR);
+  ///
+  /// Capped at 100x, matching the receptor ODE's R floor of 0.01
+  /// (`curR.clamp(0.01, 1.0)`): the previous 0.05 floor capped the
+  /// multiplier at 20x, contradicting ODE equilibria below R = 0.05
+  /// (e.g. steep psychedelic tolerance near R ~ 0.017).
+  double get ec50Multiplier => 1.0 / math.max(0.01, currentReceptorR);
 
   bool get isActive => currentTolerance > 0.02;
 
@@ -717,7 +722,31 @@ bool _isWeightNormalizedDoseUnit(String unit) {
 /// - `EC50` stays invariant regardless of how large or stacked the user's doses are
 /// - Both the receptor downregulation ODE and the subjective effect Hill curve
 ///   share the exact same concentration reference scale.
-double estimateSubstanceEc50({
+///
+/// For `scope: 'daily'` tiers the anchor is the steady-state average
+/// concentration at the common daily dose, not a single-dose peak
+/// (see [Ec50Anchor.dailySteadyStateAverage]).
+
+/// How an [estimateSubstanceEc50Detailed] anchor was derived.
+enum Ec50Anchor {
+  /// Peak concentration of a single `common` dose (`scope: 'single'`).
+  singleCommonPeak,
+
+  /// Steady-state average concentration at a `common` **daily** dose
+  /// (`scope: 'daily'`): `Css,avg = F * (daily dose / 24 h) / CL`.
+  /// A daily `common` must not be anchored as if the whole day's dose
+  /// were taken at once.
+  dailySteadyStateAverage,
+
+  /// No usable tier anchor (missing tiers, or a tier unit without a
+  /// mass equivalent such as IU without potency / seeds / µg/h):
+  /// fell back to a fraction of the observed PK peak.
+  pkPeakFallback,
+}
+
+/// [estimateSubstanceEc50] plus the anchor provenance, so consumers can
+/// tell a daily-scope steady-state anchor from a single-dose peak.
+({double ec50, Ec50Anchor anchor}) estimateSubstanceEc50Detailed({
   required DrugRecord drug,
   required SimulationOutput pk,
   required double weightKg,
@@ -739,14 +768,19 @@ double estimateSubstanceEc50({
     final refWeightKg = _isWeightNormalizedDoseUnit(commonUnit)
         ? weightKg
         : kEc50ReferenceWeightKg;
-    final commonMg = doseToMg(
+    final commonMg = tryDoseToMg(
       commonAmt,
       commonUnit,
       densityGPerMl: density,
       weightKg: refWeightKg,
+      iuPotencyMgPerIu: drug.parameters['iu_potency_mg_per_iu'],
     );
     double estDisplay;
-    if (drug.modelType == ModelType.widmarkBac) {
+    if (commonMg == null) {
+      // Tier unit has no mass equivalent with the context available
+      // (IU without potency, seeds, µg/h rate): no tier anchor.
+      estDisplay = 0.0;
+    } else if (drug.modelType == ModelType.widmarkBac) {
       final rawR = drug.parameters['widmark_r'];
       final widmarkR = (rawR != null && rawR > 0) ? rawR : 0.615;
       final vdDl = widmarkR * refWeightKg * 10.0;
@@ -758,10 +792,9 @@ double estimateSubstanceEc50({
         drug.molecularWeight,
       );
     } else {
-      final vd =
-          drug.parameters['volume_of_distribution'] ??
-          drug.parameters['vd_per_kg'] ??
-          1.0;
+      // True Vd: restore (Vd/F)*F when the stated value is apparent,
+      // matching the simulation scale (see VdBasis).
+      final vd = drug.effectiveVdPerKg() ?? 1.0;
       final vdMl = vd * refWeightKg * 1000.0;
       final rawBio = drug.parameters['bioavailability'];
       final f = (rawBio != null && rawBio.isFinite && rawBio > 0)
@@ -779,26 +812,53 @@ double estimateSubstanceEc50({
       final eqFactor = (rawEq != null && rawEq.isFinite && rawEq > 0)
           ? rawEq
           : 1.0;
-      double peakFrac = 0.85;
-      if (ka > 0 && ke > 0) {
-        if ((ka - ke).abs() > 1e-4) {
-          final tMax = math.log(ka / ke) / (ka - ke);
-          peakFrac = math.exp(-ke * tMax).clamp(1e-4, 1.0);
-        } else {
-          peakFrac = math.exp(-1.0);
-        }
-      }
       final unitFactor = mgPerMlToUnitFactor(displayUnit, drug.molecularWeight);
-      estDisplay = vdMl > 0
-          ? (commonMg * eqFactor * f * peakFrac / vdMl) * unitFactor
-          : 0.0;
+      if (tiers != null && tiers.scope == 'daily' && ke > 0 && vdMl > 0) {
+        // Daily-scope common is a 24 h total: anchor EC50 to the
+        // steady-state average concentration it produces,
+        // Css,avg = F * (dose/24h) / CL with CL = ke * Vd, instead of
+        // the peak of the whole day's dose taken at once.
+        estDisplay =
+            (commonMg * eqFactor * f / (24.0 * ke * vdMl)) * unitFactor;
+      } else {
+        double peakFrac = 0.85;
+        if (ka > 0 && ke > 0) {
+          if ((ka - ke).abs() > 1e-4) {
+            final tMax = math.log(ka / ke) / (ka - ke);
+            peakFrac = math.exp(-ke * tMax).clamp(1e-4, 1.0);
+          } else {
+            peakFrac = math.exp(-1.0);
+          }
+        }
+        estDisplay = vdMl > 0
+            ? (commonMg * eqFactor * f * peakFrac / vdMl) * unitFactor
+            : 0.0;
+      }
     }
     if (estDisplay.isFinite && estDisplay > 1e-9) {
-      return estDisplay;
+      return (
+        ec50: estDisplay,
+        anchor: (tiers != null && tiers.scope == 'daily')
+            ? Ec50Anchor.dailySteadyStateAverage
+            : Ec50Anchor.singleCommonPeak,
+      );
     }
   }
-  return pkPeak > 1e-9 ? pkPeak * 0.55 : 1.0;
+  return (
+    ec50: pkPeak > 1e-9 ? pkPeak * 0.55 : 1.0,
+    anchor: Ec50Anchor.pkPeakFallback,
+  );
 }
+
+double estimateSubstanceEc50({
+  required DrugRecord drug,
+  required SimulationOutput pk,
+  required double weightKg,
+}) => estimateSubstanceEc50Detailed(
+  drug: drug,
+  pk: pk,
+  weightKg: weightKg,
+).ec50;
 
 double _interpSeries(List<double> xs, List<double> ys, double x) {
   final n = math.min(xs.length, ys.length);

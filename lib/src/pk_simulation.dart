@@ -145,11 +145,21 @@ Map<String, double> _scaleClearanceParamMap(
   final k10 = out['k10'];
   if (k10 != null && k10 > 0) {
     out['k10'] = k10 * clMultiplier;
-  } else {
-    final beta = out['beta'];
-    if (beta != null && beta > 0) {
-      out['beta'] = beta * clMultiplier;
-    }
+  }
+  // `beta` scales unconditionally: the two-compartment k10 path ignores
+  // a stated beta (it derives its own), while the bi-exponential path
+  // reads beta directly even when k10 is present for its AUC weight
+  // derivation — gating beta scaling on k10's absence left that path's
+  // terminal slope unmoved by MAP.
+  final beta = out['beta'];
+  if (beta != null && beta > 0) {
+    out['beta'] = beta * clMultiplier;
+  }
+  // Widmark ethanol elimination is Michaelis-Menten: clearance scaling
+  // moves Vmax (mg/dL/h); Km is a concentration and does not scale.
+  final widmarkVmax = out['widmark_vmax_mg_dl_h'];
+  if (widmarkVmax != null && widmarkVmax > 0) {
+    out['widmark_vmax_mg_dl_h'] = widmarkVmax * clMultiplier;
   }
   final alpha = out['alpha'];
   if (alpha != null && alpha > 0) {
@@ -166,7 +176,14 @@ Map<String, double> _scaleClearanceParamMap(
   return out;
 }
 
-DrugRecord _scaleDrugClearance(DrugRecord drug, double clMultiplier) {
+/// Returns [drug] with every systemic clearance parameter scaled by
+/// [clMultiplier] (the MAP clearance step): half-life, `k_clear`/`k10`/
+/// `beta`/`alpha`, distribution rates, depot/oral elimination, CL
+/// totals, Widmark `Vmax`, and the active metabolite's half-life.
+/// Apparent half-lives, `Km`, absorption/release rates, tiers and
+/// their markers, `vd_basis`, and estimated-parameter flags are
+/// preserved unchanged.
+DrugRecord scaleDrugClearance(DrugRecord drug, double clMultiplier) {
   final scaledRouteParams = drug.routeParams == null
       ? null
       : {
@@ -201,6 +218,9 @@ DrugRecord _scaleDrugClearance(DrugRecord drug, double clMultiplier) {
     allometricWeight: drug.allometricWeight,
     trackedOnly: drug.trackedOnly,
     estimatedPk: drug.estimatedPk,
+    estimatedPkParameters: drug.estimatedPkParameters,
+    vdBasis: drug.vdBasis,
+    routeVdBasis: drug.routeVdBasis,
     halfLifeApparent: drug.halfLifeApparent,
     routeHalfLifeApparent: drug.routeHalfLifeApparent,
     parameters: _scaleClearanceParamMap(
@@ -212,7 +232,17 @@ DrugRecord _scaleDrugClearance(DrugRecord drug, double clMultiplier) {
     durationPhases: drug.durationPhases,
     dosageTiers: drug.dosageTiers,
     routeDosageTiers: drug.routeDosageTiers,
-    activeMetabolite: drug.activeMetabolite,
+    // Tier markers must survive MAP rebuilding: dropping them made a
+    // scaled record lose its explicit no-tiers declaration and fall
+    // back to synthesized tiers.
+    tiersNotApplicable: drug.tiersNotApplicable,
+    tiersStatus: drug.tiersStatus,
+    // The active metabolite's elimination is clearance too: its
+    // half-life scales inversely with the MAP multiplier, like the
+    // parent's. (Formation follows the parent pole, already scaled.)
+    activeMetabolite: drug.activeMetabolite?.copyWith(
+      halfLife: drug.activeMetabolite!.halfLife / clMultiplier,
+    ),
     ddiWashoutH: drug.ddiWashoutH,
     vdScalingMode: drug.vdScalingMode,
     logP: drug.logP,
@@ -285,7 +315,7 @@ IndividualPkMapEstimate? estimateIndividualPkMap({
     final scaledDrugs = <String, DrugRecord>{
       for (final entry in drugsById.entries)
         entry.key: resolveDrugGroupId(entry.value) == groupId
-            ? _scaleDrugClearance(entry.value, clMult)
+            ? scaleDrugClearance(entry.value, clMult)
             : entry.value,
     };
     final out = simulatePk(
@@ -332,6 +362,7 @@ IndividualPkMapEstimate? estimateIndividualPkMap({
     usedObsCount: fit.usedObsCount,
     objectiveValue: fit.objectiveValue,
     betaTargetUnreachable: bestSim.betaTargetUnreachable,
+    betaTargetNearSingular: bestSim.betaTargetNearSingular,
     halfLifeApparent: bestSim.halfLifeApparent,
     calibratedOutput: SimulationOutput(
       timeH: bestSim.timeH,
@@ -344,6 +375,7 @@ IndividualPkMapEstimate? estimateIndividualPkMap({
       metaboliteConcentrations: calibratedMet,
       activeMetaboliteName: bestSim.activeMetaboliteName,
       betaTargetUnreachable: bestSim.betaTargetUnreachable,
+      betaTargetNearSingular: bestSim.betaTargetNearSingular,
       halfLifeApparent: bestSim.halfLifeApparent,
     ),
   );
@@ -669,6 +701,7 @@ typedef _DoseKernel = ({
   double Function(double tau, double doseMg) evalAmount,
   double maxTau,
   bool betaTargetUnreachable,
+  bool betaTargetNearSingular,
 });
 
 SimulationOutput? _simulateGroup({
@@ -770,9 +803,12 @@ SimulationOutput? _simulateGroup({
 
   final parentBodyComp = resolveDrugBodyCompositionProfile(parent);
   final effectiveVdWeightKg = physiology.effectiveVdWeightKg(parentBodyComp);
+  // Restore true Vd when the stated value is apparent Vd/F (see
+  // VdBasis): kernels already carry F_route, so dividing by Vd/F as
+  // well would count F twice. No vd_basis -> stated value, unchanged.
   final vdPerKg =
-      parent.parameters['volume_of_distribution'] ??
-      activeItems.first.drug.parameters['volume_of_distribution'] ??
+      parent.effectiveVdPerKg() ??
+      activeItems.first.drug.effectiveVdPerKg() ??
       1.0;
   final vdMl = vdPerKg * effectiveVdWeightKg * 1000.0;
   if (vdMl <= 0) return null;
@@ -1117,10 +1153,45 @@ SimulationOutput? _simulateGroup({
     betaTargetUnreachable: preparedDoses.any(
       (d) => d.kernel.betaTargetUnreachable,
     ),
+    betaTargetNearSingular: preparedDoses.any(
+      (d) => d.kernel.betaTargetNearSingular,
+    ),
     halfLifeApparent: preparedDoses.any(
       (d) => d.drug.isHalfLifeApparentForRoute(d.route),
     ),
   );
+}
+
+/// Systemic elimination rate for routes whose kernel takes an explicit
+/// `k3` (patch/pellet, sublingual dual, gel, depot).
+///
+/// Priority: explicit systemic rates (`k_clear`, then `k10`/`beta`),
+/// then the stated half-life, then [fallback]. The historical code read
+/// only `k_clear` and fell straight to the 0.41 /h default, so a record
+/// stating only `half_life` (e.g. 24 h) was eliminated at a 1.7 h
+/// half-life on those routes. A half-life-derived rate respects
+/// [halfLifeApparent]: an apparent (release-limited) value takes no
+/// allometric clearance scaling, explicit rates always do.
+double _systemicKe(
+  Map<String, double> params, {
+  required double alloFactor,
+  bool halfLifeApparent = false,
+  double fallback = 0.41,
+  List<String> preferredKeys = const ['k_clear'],
+}) {
+  for (final key in preferredKeys) {
+    final v = params[key];
+    if (v != null && v.isFinite && v > 0) return v * alloFactor;
+  }
+  for (final key in const ['k_clear', 'k10', 'beta']) {
+    final v = params[key];
+    if (v != null && v.isFinite && v > 0) return v * alloFactor;
+  }
+  final hl = params['half_life'];
+  if (hl != null && hl.isFinite && hl > 0) {
+    return (math.ln2 / hl) * (halfLifeApparent ? 1.0 : alloFactor);
+  }
+  return fallback * alloFactor;
 }
 
 _DoseKernel _buildDoseKernel(
@@ -1139,14 +1210,24 @@ _DoseKernel _buildDoseKernel(
       evalAmount: (_, _) => 0.0,
       maxTau: 0.0,
       betaTargetUnreachable: false,
+      betaTargetNearSingular: false,
     );
   }
 
   final routeOverride = drug.routeParams?[route];
-  final mergedParams = routeOverride != null
+  var mergedParams = routeOverride != null
       ? {...drug.parameters, ...routeOverride}
       : drug.parameters;
   final halfLifeApparent = drug.isHalfLifeApparentForRoute(route);
+  // Apparent Vd/F: kernels that read volume_of_distribution directly
+  // (bi-exponential AUC weight derivation) must see the restored true
+  // Vd, matching the group concentration scale (see VdBasis).
+  if (drug.vdBasisForRoute(route) == VdBasis.vdOverF) {
+    final effVd = drug.effectiveVdPerKg(route: route);
+    if (effVd != null) {
+      mergedParams = {...mergedParams, 'volume_of_distribution': effVd};
+    }
+  }
 
   double horizonFromRate(double minRate, [double floorH = 168.0]) {
     if (!minRate.isFinite || minRate <= 0) return 24.0 * 60.0;
@@ -1157,8 +1238,11 @@ _DoseKernel _buildDoseKernel(
       route == 'pellet' ||
       routeOverride?['zero_order_patch'] == 1 ||
       drug.modelType == ModelType.zeroOrderPatch) {
-    final baseK3 = mergedParams['k_clear'] ?? 0.41;
-    final k3 = baseK3 * alloFactor;
+    final k3 = _systemicKe(
+      mergedParams,
+      alloFactor: alloFactor,
+      halfLifeApparent: halfLifeApparent,
+    );
     final rateUgDay = extras?.releaseRateUgDay ?? 0.0;
     final safeWear = wearH > 0
         ? wearH
@@ -1192,13 +1276,16 @@ _DoseKernel _buildDoseKernel(
       ),
       maxTau: safeWear + horizonFromRate(minTailRate, 72.0),
       betaTargetUnreachable: false,
+      betaTargetNearSingular: false,
     );
   }
 
   if (route == 'sublingual' && routeOverride?['sublingual_dual'] == 1) {
-    final k3 =
-        (mergedParams['k_clear'] ?? drug.parameters['k_clear'] ?? 0.41) *
-        alloFactor;
+    final k3 = _systemicKe(
+      mergedParams,
+      alloFactor: alloFactor,
+      halfLifeApparent: halfLifeApparent,
+    );
     final oralK2 = mergedParams['oral_k2'];
     final slowRates = [
       mergedParams['oral_ka'] ?? 0.32,
@@ -1216,17 +1303,23 @@ _DoseKernel _buildDoseKernel(
       ),
       maxTau: horizonFromRate(slowRates.reduce(math.min), 24.0 * 7),
       betaTargetUnreachable: false,
+      betaTargetNearSingular: false,
     );
   }
 
   if (route == 'gel' && mergedParams['gel_arm'] != null) {
     final ka = mergedParams['ka'] ?? 0.0193;
-    final k3 = (mergedParams['k_clear'] ?? 0.41) * alloFactor;
+    final k3 = _systemicKe(
+      mergedParams,
+      alloFactor: alloFactor,
+      halfLifeApparent: halfLifeApparent,
+    );
     final f = gelSiteBioavailability(mergedParams, extras) * molarFactor;
     return (
       evalAmount: (tau, doseMg) => stable2StepAmount(tau, doseMg, f, ka, k3),
       maxTau: horizonFromRate(math.min(ka, k3), 24.0 * 7),
       betaTargetUnreachable: false,
+      betaTargetNearSingular: false,
     );
   }
 
@@ -1236,12 +1329,13 @@ _DoseKernel _buildDoseKernel(
     // clearance scaling. An explicit k_clear remains systemic and scales.
     final ke = hl > 0
         ? (math.ln2 / hl) * (halfLifeApparent ? 1.0 : alloFactor)
-        : (mergedParams['k_clear'] ?? 0.41) * alloFactor;
+        : _systemicKe(mergedParams, alloFactor: alloFactor);
     final f = (mergedParams['bioavailability'] ?? 1.0) * molarFactor;
     return (
       evalAmount: (tau, doseMg) => ivBolusAmount(tau, doseMg, ke, f),
       maxTau: horizonFromRate(ke, 24.0 * 7),
       betaTargetUnreachable: false,
+      betaTargetNearSingular: false,
     );
   }
 
@@ -1250,11 +1344,13 @@ _DoseKernel _buildDoseKernel(
       final k1Scale = route == 'sc'
           ? (routeOverride?['sc_k1_scale'] ?? 0.5)
           : 1.0;
-      final k3 =
-          (mergedParams['depot_clearance'] ??
-              mergedParams['k_clear'] ??
-              0.041) *
-          alloFactor;
+      final k3 = _systemicKe(
+        mergedParams,
+        alloFactor: alloFactor,
+        halfLifeApparent: halfLifeApparent,
+        fallback: 0.041,
+        preferredKeys: const ['depot_clearance', 'k_clear'],
+      );
       final candidates = <double>[
         if (mergedParams['k1_fast'] != null && mergedParams['k1_fast']! > 0)
           mergedParams['k1_fast']! * k1Scale,
@@ -1279,13 +1375,17 @@ _DoseKernel _buildDoseKernel(
         ),
         maxTau: horizonFromRate(minRate, 24.0 * 21),
         betaTargetUnreachable: false,
+        betaTargetNearSingular: false,
       );
     }
 
     if (route == 'oral') {
-      final k3 =
-          (mergedParams['oral_ke'] ?? mergedParams['k_clear'] ?? 0.41) *
-          alloFactor;
+      final k3 = _systemicKe(
+        mergedParams,
+        alloFactor: alloFactor,
+        halfLifeApparent: halfLifeApparent,
+        preferredKeys: const ['oral_ke', 'k_clear'],
+      );
       final oralK2 = mergedParams['oral_k2'];
       final rates = [
         mergedParams['oral_ka'] ?? mergedParams['ka'] ?? 0.32,
@@ -1302,6 +1402,7 @@ _DoseKernel _buildDoseKernel(
         ),
         maxTau: horizonFromRate(rates.reduce(math.min), 24.0 * 7),
         betaTargetUnreachable: false,
+        betaTargetNearSingular: false,
       );
     }
 
@@ -1321,12 +1422,16 @@ _DoseKernel _buildDoseKernel(
             oneCompartmentAmount(tau, doseMg * molarFactor, model),
         maxTau: horizonFromRate(minRate, 24.0 * 7),
         betaTargetUnreachable: false,
+        betaTargetNearSingular: false,
       );
     }
 
-    final k3 =
-        (mergedParams['oral_ke'] ?? mergedParams['k_clear'] ?? 0.41) *
-        alloFactor;
+    final k3 = _systemicKe(
+      mergedParams,
+      alloFactor: alloFactor,
+      halfLifeApparent: halfLifeApparent,
+      preferredKeys: const ['oral_ke', 'k_clear'],
+    );
     return (
       evalAmount: (tau, doseMg) => depotOralAmount(
         tau,
@@ -1340,13 +1445,17 @@ _DoseKernel _buildDoseKernel(
         24.0 * 7,
       ),
       betaTargetUnreachable: false,
+      betaTargetNearSingular: false,
     );
   }
 
   if (route == 'oral' && (mergedParams['oral_k2'] ?? 0) > 0) {
-    final k3 =
-        (mergedParams['oral_ke'] ?? mergedParams['k_clear'] ?? 0.41) *
-        alloFactor;
+    final k3 = _systemicKe(
+      mergedParams,
+      alloFactor: alloFactor,
+      halfLifeApparent: halfLifeApparent,
+      preferredKeys: const ['oral_ke', 'k_clear'],
+    );
     return (
       evalAmount: (tau, doseMg) => depotOralAmount(
         tau,
@@ -1363,6 +1472,7 @@ _DoseKernel _buildDoseKernel(
         24.0 * 7,
       ),
       betaTargetUnreachable: false,
+      betaTargetNearSingular: false,
     );
   }
 
@@ -1390,6 +1500,7 @@ _DoseKernel _buildDoseKernel(
       ),
       maxTau: horizonFromRate(minRate, 24.0 * 7),
       betaTargetUnreachable: false,
+      betaTargetNearSingular: false,
     );
   }
 
@@ -1411,6 +1522,7 @@ _DoseKernel _buildDoseKernel(
           twoCompartmentAmount(tau, doseMg * molarFactor, model),
       maxTau: horizonFromRate(minRate, 24.0 * 7),
       betaTargetUnreachable: model.betaTargetUnreachable,
+      betaTargetNearSingular: model.betaTargetNearSingular,
     );
   }
 
@@ -1430,6 +1542,7 @@ _DoseKernel _buildDoseKernel(
         oneCompartmentAmount(tau, doseMg * molarFactor, model),
     maxTau: horizonFromRate(minRate, 24.0 * 7),
     betaTargetUnreachable: false,
+    betaTargetNearSingular: false,
   );
 }
 
@@ -1525,6 +1638,7 @@ _DoseKernel? _buildActiveMetaboliteKernel({
         equivScale,
     maxTau: maxTau,
     betaTargetUnreachable: false,
+    betaTargetNearSingular: false,
   );
 }
 

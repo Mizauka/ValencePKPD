@@ -555,6 +555,7 @@ SimulationOutput applyCalibrationToSimulationOutput(
     metaboliteConcentrations: scaledMet,
     activeMetaboliteName: sim.activeMetaboliteName,
     betaTargetUnreachable: sim.betaTargetUnreachable,
+    betaTargetNearSingular: sim.betaTargetNearSingular,
     halfLifeApparent: sim.halfLifeApparent,
   );
 }
@@ -612,6 +613,7 @@ class IndividualPkMapEstimate {
     required this.objectiveValue,
     this.calibratedOutput,
     this.betaTargetUnreachable = false,
+    this.betaTargetNearSingular = false,
     this.halfLifeApparent = false,
   });
 
@@ -629,6 +631,12 @@ class IndividualPkMapEstimate {
   /// baseline parameter set that was already unreachable, never a degradation
   /// manufactured by the MAP search itself.
   final bool betaTargetUnreachable;
+
+  /// Diagnostic: true when the fitted simulation's two-compartment
+  /// kernel sat in the near-singular `k21`/`betaTarget` regime and its
+  /// derived `k10` was clamped (see
+  /// `TwoCompartmentParams.betaTargetNearSingular`).
+  final bool betaTargetNearSingular;
 
   /// Diagnostic: true when a contributing dose used an apparent
   /// (flip-flop / release-limited) half-life. That value was excluded from

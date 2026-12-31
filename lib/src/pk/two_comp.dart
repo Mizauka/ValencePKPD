@@ -11,6 +11,7 @@ class TwoCompartmentParams {
     required this.k21,
     required this.isOneCompDegenerate,
     this.betaTargetUnreachable = false,
+    this.betaTargetNearSingular = false,
   });
 
   final double f;
@@ -25,7 +26,22 @@ class TwoCompartmentParams {
   /// In that regime the builder degrades explicitly to 1-compartment at the
   /// requested `betaTarget` so the stated terminal half-life is preserved.
   final bool betaTargetUnreachable;
+
+  /// True when `betaTarget < k21 <= betaTarget / 0.9`: technically
+  /// reachable, but the exact `k10 = beta*(k12+k21-beta)/(k21-beta)`
+  /// diverges as `k21 -> beta+`, so clearance (and the AUC collapse
+  /// `AUC = F*Dose/(k10*V1)`) is manufactured by a near-zero denominator
+  /// rather than by data. The builder clamps the derivation to
+  /// `betaEff = 0.9 * k21`, bounding `k10` at roughly
+  /// `9 * (k12 + 0.1*k21)` and accepting a terminal slope up to ~11%
+  /// slower than the stated half-life, instead of emitting a curve
+  /// whose AUC has collapsed by orders of magnitude.
+  final bool betaTargetNearSingular;
 }
+
+/// Fraction of `k21` used as the clamped terminal-rate target in the
+/// near-singular regime (see [TwoCompartmentParams.betaTargetNearSingular]).
+const double kTwoCompNearSingularBetaFraction = 0.9;
 
 TwoCompartmentParams createTwoCompartment(
   Map<String, double> params, {
@@ -51,9 +67,12 @@ TwoCompartmentParams createTwoCompartment(
   final k21 = k21Base * safeAllo;
 
   if (k12Base <= 1e-12 || k21Base <= 1e-12) {
+    final rawBeta = params['beta'];
     final keBase = halfLife > 0
         ? math.ln2 / halfLife
-        : (params['k10'] ?? params['k_clear'] ?? 0.01579);
+        : (params['k10'] ??
+              params['k_clear'] ??
+              ((rawBeta != null && rawBeta > 0) ? rawBeta : 0.01579));
     // Apparent half-life: release-limited terminal slope, no allometric
     // clearance scaling (explicit k10/k_clear remain systemic).
     final ke =
@@ -84,11 +103,29 @@ TwoCompartmentParams createTwoCompartment(
     );
   }
 
+  // Terminal-rate target: stated half-life first, then an explicit
+  // `beta` parameter (a record that states only `beta` + `k12`/`k21`
+  // must not silently fall back to the 43.9 h default), then `k_clear`.
+  final rawBeta = params['beta'];
+  final rawKClear = params['k_clear'];
+  final betaBase = halfLife > 0
+      ? math.ln2 / halfLife
+      : ((rawBeta != null && rawBeta > 0)
+            ? rawBeta
+            : ((rawKClear != null && rawKClear > 0)
+                  ? rawKClear
+                  : 0.01579));
   final betaTarget =
-      (halfLife > 0 ? math.ln2 / halfLife : 0.01579) *
-      ((halfLife > 0 && halfLifeApparent) ? 1.0 : safeAllo);
+      betaBase * ((halfLife > 0 && halfLifeApparent) ? 1.0 : safeAllo);
   if (k21 > betaTarget + 1e-9) {
-    final k10 = (betaTarget * (k12 + k21 - betaTarget)) / (k21 - betaTarget);
+    // Near-singular guard: clamp the derivation target so k10 stays
+    // bounded (see betaTargetNearSingular).
+    final nearSingular =
+        betaTarget > kTwoCompNearSingularBetaFraction * k21;
+    final betaEff = nearSingular
+        ? kTwoCompNearSingularBetaFraction * k21
+        : betaTarget;
+    final k10 = (betaEff * (k12 + k21 - betaEff)) / (k21 - betaEff);
     final s = k10 + k12 + k21;
     final p = k10 * k21;
     final disc = math.sqrt(math.max(0.0, s * s - 4 * p));
@@ -99,6 +136,7 @@ TwoCompartmentParams createTwoCompartment(
       beta: 0.5 * (s - disc),
       k21: k21,
       isOneCompDegenerate: false,
+      betaTargetNearSingular: nearSingular,
     );
   }
 
