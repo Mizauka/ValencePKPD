@@ -222,7 +222,15 @@ List<String> classifyDrugDdiClasses(DrugRecord? drug) {
 
 /// Best (highest-severity) rule across the Cartesian product of two drugs'
 /// class sets (primary + secondary on both sides), or null when no pair
-/// matches or every match is `lowRisk`.
+/// matches or every match is lookup-only (`lowRisk` or `unverifiedOnly`).
+///
+/// This is the single gate for every active-alert path
+/// ([evaluateActiveInteractions], [evaluateCandidateInteractions],
+/// [evaluateBatchCandidateInteractions] and their aggregation), so an
+/// purely-unverified rule can neither raise an alert on its own nor
+/// escalate an aggregated cluster; mixed verified + `UNVERIFIED` rules
+/// alert normally. Lookup/list paths ([DdiConfig.lookupInteraction],
+/// [DdiConfig.visibleInteractions]) intentionally keep all rules.
 ///
 /// Ties keep the earliest class pair in iteration order — primary×primary
 /// first — so a primary-class rule is never displaced by an equal-severity
@@ -239,7 +247,7 @@ lookupBestClassInteraction(
       // Same-class pairing only fires on an explicit intra-class (a, a)
       // rule in the dataset, exactly as lookupInteraction requires.
       final rule = config.lookupInteraction(a, b);
-      if (rule == null || rule.severity == DdiSeverity.lowRisk) continue;
+      if (rule == null || !rule.triggersActiveAlert) continue;
       if (best == null ||
           _kSeverityRank[rule.severity]! >
               _kSeverityRank[best.rule.severity]!) {

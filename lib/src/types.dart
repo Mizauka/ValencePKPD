@@ -674,6 +674,8 @@ class DrugRecord {
     this.durationPhases,
     this.dosageTiers,
     this.routeDosageTiers,
+    this.tiersNotApplicable,
+    this.tiersStatus,
     this.activeMetabolite,
     this.ddiWashoutH,
     this.vdScalingMode,
@@ -738,7 +740,34 @@ class DrugRecord {
   final Map<String, DurationPhase>? durationPhases;
   final DosageTiers? dosageTiers;
   final Map<String, DosageTiers>? routeDosageTiers;
+
+  /// Dataset `tiers_not_applicable` reason key (open vocabulary, preserved
+  /// verbatim) declaring that dosage tiers do not apply to this entry,
+  /// e.g. `inhaled_mac`, `topical_local`, `metabolite_no_dosing`.
+  final String? tiersNotApplicable;
+
+  /// Dataset `tiers_status` value preserved verbatim; the known value
+  /// `no_verifiable_data` declares that no verifiable tier data exists.
+  final String? tiersStatus;
+
   final ActiveMetaboliteSpec? activeMetabolite;
+
+  /// Why this entry has no dosage tiers, or null when tiers apply (or the
+  /// dataset simply states none). Explicit [dosageTiers] /
+  /// [routeDosageTiers] always win: when either is present this is null,
+  /// so a stale marker can never hide real tier data.
+  String? get tiersUnavailableReason {
+    if (dosageTiers != null ||
+        (routeDosageTiers != null && routeDosageTiers!.isNotEmpty)) {
+      return null;
+    }
+    final na = tiersNotApplicable?.trim();
+    if (na != null && na.isNotEmpty) return na;
+    if (tiersStatus?.trim() == 'no_verifiable_data') {
+      return 'no_verifiable_data';
+    }
+    return null;
+  }
 
   /// Optional explicit pharmacological DDI washout window in hours (§30.10),
   /// e.g. 336 h (14 d) for irreversible MAOIs or multi-week washout for
@@ -963,6 +992,31 @@ class DrugRecord {
       }
     }
 
+    // tiers_not_applicable / tiers_status: top-level dataset fields, with a
+    // nested-in-dosage_tiers fallback. Open-vocabulary strings preserved
+    // verbatim; a bare `true` means "not applicable, reason unstated".
+    String? parseTiersMarker(String key) {
+      dynamic rawValue = raw[key];
+      if (rawValue == null && raw['dosage_tiers'] is Map) {
+        rawValue = (raw['dosage_tiers'] as Map)[key];
+      }
+      if (rawValue == null) return null;
+      if (rawValue == true) {
+        return key == 'tiers_not_applicable' ? 'not_applicable' : null;
+      }
+      final text = rawValue.toString().trim();
+      if (text.isEmpty) return null;
+      if (rawValue is! String && strict) {
+        throw FormatException(
+          'DrugRecord("$drugId") has non-string $key: $rawValue',
+        );
+      }
+      return text;
+    }
+
+    final tiersNotApplicable = parseTiersMarker('tiers_not_applicable');
+    final tiersStatus = parseTiersMarker('tiers_status');
+
     double? ddiWashoutH;
     if (raw.containsKey('ddi_washout_h') && raw['ddi_washout_h'] != null) {
       final rawWashout = raw['ddi_washout_h'];
@@ -1099,6 +1153,8 @@ class DrugRecord {
       durationPhases: durationPhases,
       dosageTiers: dosageTiers,
       routeDosageTiers: routeDosageTiers,
+      tiersNotApplicable: tiersNotApplicable,
+      tiersStatus: tiersStatus,
       activeMetabolite: ActiveMetaboliteSpec.parse(
         raw['active_metabolite'],
         drugId: drugId,
@@ -1167,6 +1223,10 @@ class DrugRecord {
         if (routeDosageTiers != null && routeDosageTiers!.isNotEmpty)
           'routes': routeDosageTiers!.map((k, v) => MapEntry(k, v.toJson())),
       },
+    if (tiersNotApplicable != null && tiersNotApplicable!.isNotEmpty)
+      'tiers_not_applicable': tiersNotApplicable,
+    if (tiersStatus != null && tiersStatus!.isNotEmpty)
+      'tiers_status': tiersStatus,
     if (activeMetabolite != null)
       'active_metabolite': activeMetabolite!.toJson(),
     if (ddiWashoutH != null && ddiWashoutH! > 0) 'ddi_washout_h': ddiWashoutH,
