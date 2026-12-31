@@ -454,7 +454,7 @@ void main() {
           'molecular_weight': 356.5,
           'depot_model': true,
           'allometric_weight': true,
-          if (logP != null) 'log_p': logP,
+          'log_p': ?logP,
           'routes': [
             {'route': 'injection', 'unit': 'mg'},
           ],
@@ -498,6 +498,246 @@ void main() {
         for (var i = 0; i < simA.concentrations.length; i++) {
           expect(simB.concentrations[i], closeTo(simA.concentrations[i], 1e-12));
         }
+      },
+    );
+
+    test(
+      'AgeBracket covers 10..120 contiguously, parses aliases, and exact ageYears takes precedence over ageBracket',
+      () {
+        expect(AgeBracket.values.length, 7);
+        for (var age = 10; age <= 120; age++) {
+          final b = AgeBracket.fromAgeYears(age.toDouble());
+          expect(b, isNotNull, reason: 'age=$age must map to a bracket');
+          expect(age, greaterThanOrEqualTo(b!.minAgeYears));
+          if (b.maxAgeYears != null) {
+            expect(age, lessThanOrEqualTo(b.maxAgeYears!));
+          }
+        }
+        expect(AgeBracket.fromAgeYears(9.9), isNull);
+        expect(AgeBracket.fromAgeYears(120.1), isNull);
+
+        expect(AgeBracket.tryFromId('early_puberty'), AgeBracket.earlyPuberty);
+        expect(AgeBracket.tryFromId('10-13'), AgeBracket.earlyPuberty);
+        expect(AgeBracket.tryFromId('14_17'), AgeBracket.lateAdolescence);
+        expect(AgeBracket.tryFromId('18_25'), AgeBracket.youngAdult);
+        expect(AgeBracket.tryFromId('26_39'), AgeBracket.primeAdult);
+        expect(AgeBracket.tryFromId('40_59'), AgeBracket.midlife);
+        expect(AgeBracket.tryFromId('60_74'), AgeBracket.olderAdult);
+        expect(AgeBracket.tryFromId('75+'), AgeBracket.advancedAge);
+        expect(AgeBracket.tryFromId('75_plus'), AgeBracket.advancedAge);
+
+        const bracketOnly = UserPhysiology(
+          weightKg: 70.0,
+          ageBracket: AgeBracket.olderAdult,
+        );
+        expect(bracketOnly.hasAge, isTrue);
+        expect(bracketOnly.isAgeFromBracket, isTrue);
+        expect(bracketOnly.hasExtendedProfile, isTrue);
+        expect(bracketOnly.effectiveAgeYears, closeTo(67.0, 1e-9));
+        expect(bracketOnly.effectiveAgeBracket, AgeBracket.olderAdult);
+        final roundTripped = UserPhysiology.fromJson(
+          bracketOnly.toJson(includeWeight: true),
+        );
+        expect(roundTripped, bracketOnly);
+
+        const both = UserPhysiology(
+          weightKg: 70.0,
+          ageYears: 24.0,
+          ageBracket: AgeBracket.olderAdult,
+        );
+        expect(both.isAgeFromBracket, isFalse);
+        expect(both.effectiveAgeYears, closeTo(24.0, 1e-9));
+        expect(both.effectiveAgeBracket, AgeBracket.youngAdult);
+      },
+    );
+
+    test(
+      'age adjusts BMI-estimated LBM for sarcopenia (exact identity at 30 yr) without overriding explicit bodyFatPercent',
+      () {
+        const noAge = UserPhysiology(weightKg: 70.0, heightCm: 170.0);
+        const age30 = UserPhysiology(
+          weightKg: 70.0,
+          heightCm: 170.0,
+          ageYears: 30.0,
+        );
+        const age20 = UserPhysiology(
+          weightKg: 70.0,
+          heightCm: 170.0,
+          ageYears: 20.0,
+        );
+        const age70 = UserPhysiology(
+          weightKg: 70.0,
+          heightCm: 170.0,
+          ageYears: 70.0,
+        );
+
+        expect(age30.leanBodyMassKg!, closeTo(noAge.leanBodyMassKg!, 1e-12));
+        expect(age20.leanBodyMassKg!, greaterThan(age30.leanBodyMassKg!));
+        expect(age70.leanBodyMassKg!, lessThan(age30.leanBodyMassKg!));
+        expect(
+          age70.effectiveBodyFatPercent!,
+          greaterThan(age30.effectiveBodyFatPercent! + 6.0),
+        );
+
+        // Explicit body fat % must never be distorted by age sarcopenia heuristic.
+        const explicitYoung = UserPhysiology(
+          weightKg: 70.0,
+          heightCm: 170.0,
+          bodyFatPercent: 22.0,
+          ageYears: 20.0,
+        );
+        const explicitOld = UserPhysiology(
+          weightKg: 70.0,
+          heightCm: 170.0,
+          bodyFatPercent: 22.0,
+          ageYears: 75.0,
+        );
+        expect(
+          explicitOld.leanBodyMassKg!,
+          closeTo(explicitYoung.leanBodyMassKg!, 1e-12),
+        );
+      },
+    );
+
+    test(
+      'age clearance scaling distinguishes renal vs Phase I hepatic vs Phase II glucuronidation and raises elderly Widmark BAC',
+      () {
+        final lithium = DrugRecord.fromRawJson({
+          'drug_id': 'lithium',
+          'name': 'Lithium',
+          'category': 'Mood Stabilizer',
+          'model_type': 'one_compartment',
+          'group_id': 'LITHIUM',
+          'dose_unit': 'mg',
+          'display_unit': 'mg/L',
+          'molecular_weight': 73.89,
+          'depot_model': false,
+          'routes': [
+            {'route': 'oral', 'unit': 'mg'},
+          ],
+          'parameters': {
+            'half_life': 24.0,
+            'volume_of_distribution': 0.7,
+            'ka': 1.2,
+            'bioavailability': 0.95,
+          },
+        });
+        final diazepam = DrugRecord.fromRawJson({
+          'drug_id': 'diazepam',
+          'name': 'Diazepam',
+          'category': 'Benzodiazepine',
+          'ddi_class': 'benzodiazepine',
+          'model_type': 'one_compartment',
+          'group_id': 'DIAZEPAM',
+          'dose_unit': 'mg',
+          'display_unit': 'ng/mL',
+          'molecular_weight': 284.74,
+          'depot_model': false,
+          'routes': [
+            {'route': 'oral', 'unit': 'mg'},
+          ],
+          'parameters': {
+            'half_life': 40.0,
+            'volume_of_distribution': 1.1,
+            'ka': 1.5,
+            'bioavailability': 0.95,
+          },
+        });
+        final lorazepam = DrugRecord.fromRawJson({
+          'drug_id': 'lorazepam',
+          'name': 'Lorazepam',
+          'category': 'Benzodiazepine',
+          'ddi_class': 'benzodiazepine',
+          'model_type': 'one_compartment',
+          'group_id': 'LORAZEPAM',
+          'dose_unit': 'mg',
+          'display_unit': 'ng/mL',
+          'molecular_weight': 321.16,
+          'depot_model': false,
+          'routes': [
+            {'route': 'oral', 'unit': 'mg'},
+          ],
+          'parameters': {
+            'half_life': 12.0,
+            'volume_of_distribution': 1.3,
+            'ka': 1.0,
+            'bioavailability': 0.90,
+          },
+        });
+
+        final liProf = resolveDrugBodyCompositionProfile(lithium);
+        final dzProf = resolveDrugBodyCompositionProfile(diazepam);
+        final lzProf = resolveDrugBodyCompositionProfile(lorazepam);
+        expect(liProf.renalClearanceFraction, closeTo(0.90, 1e-6));
+        expect(dzProf.phase2Conjugated, isFalse);
+        expect(lzProf.phase2Conjugated, isTrue);
+
+        const age30 = UserPhysiology(weightKg: 70.0, ageYears: 30.0);
+        const geriatric = UserPhysiology(
+          weightKg: 70.0,
+          ageBracket: AgeBracket.advancedAge,
+        );
+        const youth = UserPhysiology(
+          weightKg: 70.0,
+          ageBracket: AgeBracket.earlyPuberty,
+        );
+
+        expect(age30.effectiveAgeClearanceFactor(liProf), closeTo(1.0, 1e-12));
+        expect(age30.effectiveAgeClearanceFactor(dzProf), closeTo(1.0, 1e-12));
+        expect(youth.effectiveAgeClearanceFactor(liProf), greaterThan(1.03));
+
+        final liGer = geriatric.effectiveAgeClearanceFactor(liProf);
+        final dzGer = geriatric.effectiveAgeClearanceFactor(dzProf);
+        final lzGer = geriatric.effectiveAgeClearanceFactor(lzProf);
+        // Renal decline > Phase I oxidative decline > Phase II glucuronidation decline
+        expect(liGer, lessThan(dzGer));
+        expect(dzGer, lessThan(lzGer));
+        expect(lzGer, lessThan(1.0));
+
+        // Weight+age-only (no height/BF) must still slow lithium clearance &
+        // raise 48h concentration + extend simulation tail.
+        final liDoses = [
+          const DoseRecord(
+            doseId: 'li1',
+            drugId: 'lithium',
+            doseAmount: 600.0,
+            timestamp: 100.0,
+            route: 'oral',
+          ),
+        ];
+        final liAdultSim = simulatePk(
+          doses: liDoses,
+          drugsById: {'lithium': lithium},
+          physiology: age30,
+        ).first;
+        final liOldSim = simulatePk(
+          doses: liDoses,
+          drugsById: {'lithium': lithium},
+          physiology: geriatric,
+        ).first;
+        final c48Adult = interpolateConcentration(
+          liAdultSim.timeH,
+          liAdultSim.concentrations,
+          148.0,
+        )!;
+        final c48Old = interpolateConcentration(
+          liOldSim.timeH,
+          liOldSim.concentrations,
+          148.0,
+        )!;
+        expect(c48Old, greaterThan(c48Adult * 1.25));
+        expect(liOldSim.timeH.last, greaterThan(liAdultSim.timeH.last + 24.0));
+
+        // Widmark alcohol: weight+age-only reduces effectiveWidmarkR with age
+        // -> higher peak BAC in older adults.
+        expect(
+          geriatric.effectiveWidmarkR(),
+          lessThan(age30.effectiveWidmarkR()),
+        );
+        expect(
+          youth.effectiveWidmarkR(),
+          greaterThan(age30.effectiveWidmarkR()),
+        );
       },
     );
   });

@@ -8,16 +8,22 @@ import 'types.dart';
 /// weight-only PK scaling and the neutral Widmark `r = 0.615` constant.
 const double kReferenceBodyFatFraction = 0.25;
 
+/// Reference adult pharmacokinetic anchor age (30.0 yr) where all age-related
+/// body-composition, clearance, hydration, and SHBG modifiers equal 1.0.
+const double kReferenceAgeYears = 30.0;
+
 /// Default serum albumin concentration (g/L) used for Vermeulen free hormone
 /// equilibrium calculations when no lab albumin is provided.
 const double kDefaultAlbuminGL = 43.0;
 
-/// Resolved drug-level body-composition distribution parameters.
+/// Resolved drug-level body-composition & age-clearance distribution profile.
 class DrugBodyCompositionProfile {
   const DrugBodyCompositionProfile({
     required this.mode,
     required this.adiposePartitionWeight,
     this.logP,
+    this.renalClearanceFraction = 0.20,
+    this.phase2Conjugated = false,
   });
 
   /// Neutral total-body-weight profile (identical to legacy `weightKg` scaling).
@@ -25,6 +31,8 @@ class DrugBodyCompositionProfile {
       DrugBodyCompositionProfile(
         mode: BodyCompositionScalingMode.totalWeight,
         adiposePartitionWeight: kReferenceBodyFatFraction,
+        renalClearanceFraction: 0.20,
+        phase2Conjugated: false,
       );
 
   final BodyCompositionScalingMode mode;
@@ -37,9 +45,103 @@ class DrugBodyCompositionProfile {
 
   /// Optional octanol-water partition coefficient (`logP`) metadata.
   final double? logP;
+
+  /// Approximate fraction of systemic clearance mediated by renal excretion
+  /// (`[0.0, 1.0]`), governing sensitivity to age-related GFR decline.
+  final double renalClearanceFraction;
+
+  /// True when hepatic elimination relies predominantly on Phase II
+  /// glucuronidation/conjugation (e.g. lorazepam, oxazepam, temazepam,
+  /// lamotrigine), which is relatively preserved in older age compared with
+  /// Phase I CYP oxidation.
+  final bool phase2Conjugated;
 }
 
-/// Resolves the body-composition distribution profile for [drug].
+({double renalFraction, bool phase2Conjugated}) _resolveClearancePathway(
+  DrugRecord drug,
+) {
+  final idLow = drug.drugId.toLowerCase();
+  final nameLow = drug.name.toLowerCase();
+  final groupUp = drug.groupId.trim().toUpperCase();
+  final ddiLow = (drug.ddiClass ?? '').toLowerCase();
+  final catLow = (drug.category ?? '').toLowerCase();
+
+  final phase2Conjugated =
+      idLow.contains('lorazepam') ||
+      nameLow.contains('lorazepam') ||
+      idLow.contains('oxazepam') ||
+      nameLow.contains('oxazepam') ||
+      idLow.contains('temazepam') ||
+      nameLow.contains('temazepam') ||
+      idLow.contains('lamotrigine') ||
+      nameLow.contains('lamotrigine') ||
+      idLow.contains('morphine') ||
+      nameLow.contains('morphine') ||
+      idLow.contains('acetaminophen') ||
+      idLow.contains('paracetamol');
+
+  final rawRenal = drug.parameters['renal_clearance_fraction'];
+  if (rawRenal != null && rawRenal.isFinite) {
+    return (
+      renalFraction: rawRenal.clamp(0.0, 1.0),
+      phase2Conjugated: phase2Conjugated,
+    );
+  }
+
+  if (idLow.contains('lithium') ||
+      nameLow.contains('lithium') ||
+      ddiLow == 'gabapentinoid' ||
+      idLow.contains('gabapentin') ||
+      idLow.contains('pregabalin') ||
+      idLow.contains('metformin') ||
+      idLow.contains('amisulpride') ||
+      idLow.contains('sulpiride') ||
+      idLow.contains('paliperidone') ||
+      idLow.contains('memantine') ||
+      idLow.contains('topiramate') ||
+      idLow.contains('levetiracetam') ||
+      idLow.contains('acamprosate') ||
+      idLow.contains('atenolol') ||
+      idLow.contains('digoxin')) {
+    return (renalFraction: 0.90, phase2Conjugated: phase2Conjugated);
+  }
+
+  if (idLow.contains('amphetamine') ||
+      nameLow.contains('amphetamine') ||
+      idLow.contains('lisdexamfetamine') ||
+      idLow.contains('venlafaxine') ||
+      idLow.contains('desvenlafaxine') ||
+      idLow.contains('milnacipran') ||
+      idLow.contains('bupropion')) {
+    return (renalFraction: 0.40, phase2Conjugated: phase2Conjugated);
+  }
+
+  if (drug.modelType == ModelType.widmarkBac ||
+      ddiLow == 'alcohol' ||
+      idLow.contains('alcohol') ||
+      idLow.contains('ethanol')) {
+    return (renalFraction: 0.05, phase2Conjugated: false);
+  }
+
+  if (groupUp == 'E2' ||
+      groupUp == 'P4' ||
+      groupUp == 'T' ||
+      groupUp == 'CPA' ||
+      groupUp == 'BICA' ||
+      drug.source == DrugSource.hrt ||
+      catLow == 'endocrine' ||
+      ddiLow == 'benzodiazepine' ||
+      catLow.contains('benzodiazepine') ||
+      ddiLow == 'cannabis' ||
+      catLow.contains('cannabinoid') ||
+      catLow.contains('antipsychotic')) {
+    return (renalFraction: 0.10, phase2Conjugated: phase2Conjugated);
+  }
+
+  return (renalFraction: 0.20, phase2Conjugated: phase2Conjugated);
+}
+
+/// Resolves the body-composition & clearance-pathway profile for [drug].
 ///
 /// Precedence:
 /// 1. Explicit `drug.vdScalingMode` / `parameters['adipose_partition_weight']`
@@ -51,6 +153,7 @@ DrugBodyCompositionProfile resolveDrugBodyCompositionProfile(DrugRecord drug) {
   final rawAdipose = drug.parameters['adipose_partition_weight'];
   final rawLogP = drug.logP ?? drug.parameters['log_p'];
   final explicitMode = drug.vdScalingMode;
+  final pathway = _resolveClearancePathway(drug);
 
   double? adiposeFromLogP(double? logP) {
     if (logP == null || !logP.isFinite) return null;
@@ -76,6 +179,8 @@ DrugBodyCompositionProfile resolveDrugBodyCompositionProfile(DrugRecord drug) {
       mode: explicitMode,
       adiposePartitionWeight: weight,
       logP: rawLogP,
+      renalClearanceFraction: pathway.renalFraction,
+      phase2Conjugated: pathway.phase2Conjugated,
     );
   }
 
@@ -90,6 +195,8 @@ DrugBodyCompositionProfile resolveDrugBodyCompositionProfile(DrugRecord drug) {
       mode: inferredMode,
       adiposePartitionWeight: w,
       logP: rawLogP,
+      renalClearanceFraction: pathway.renalFraction,
+      phase2Conjugated: pathway.phase2Conjugated,
     );
   }
 
@@ -104,6 +211,8 @@ DrugBodyCompositionProfile resolveDrugBodyCompositionProfile(DrugRecord drug) {
       mode: inferredMode,
       adiposePartitionWeight: fromLogP,
       logP: rawLogP,
+      renalClearanceFraction: pathway.renalFraction,
+      phase2Conjugated: pathway.phase2Conjugated,
     );
   }
 
@@ -119,9 +228,11 @@ DrugBodyCompositionProfile resolveDrugBodyCompositionProfile(DrugRecord drug) {
       idLow.contains('ethanol') ||
       idLow.contains('lithium') ||
       nameLow.contains('lithium')) {
-    return const DrugBodyCompositionProfile(
+    return DrugBodyCompositionProfile(
       mode: BodyCompositionScalingMode.totalBodyWater,
       adiposePartitionWeight: 0.0,
+      renalClearanceFraction: pathway.renalFraction,
+      phase2Conjugated: pathway.phase2Conjugated,
     );
   }
 
@@ -132,9 +243,11 @@ DrugBodyCompositionProfile resolveDrugBodyCompositionProfile(DrugRecord drug) {
       idLow.contains('pregabalin') ||
       idLow.contains('caffeine') ||
       idLow.contains('metformin')) {
-    return const DrugBodyCompositionProfile(
+    return DrugBodyCompositionProfile(
       mode: BodyCompositionScalingMode.leanBodyMass,
       adiposePartitionWeight: 0.05,
+      renalClearanceFraction: pathway.renalFraction,
+      phase2Conjugated: pathway.phase2Conjugated,
     );
   }
 
@@ -143,9 +256,11 @@ DrugBodyCompositionProfile resolveDrugBodyCompositionProfile(DrugRecord drug) {
       ddiLow == 'benzodiazepine' ||
       catLow.contains('benzodiazepine') ||
       catLow.contains('antipsychotic')) {
-    return const DrugBodyCompositionProfile(
+    return DrugBodyCompositionProfile(
       mode: BodyCompositionScalingMode.lipophilicComposite,
       adiposePartitionWeight: 0.58,
+      renalClearanceFraction: pathway.renalFraction,
+      phase2Conjugated: pathway.phase2Conjugated,
     );
   }
 
@@ -156,16 +271,20 @@ DrugBodyCompositionProfile resolveDrugBodyCompositionProfile(DrugRecord drug) {
       groupUp == 'BICA' ||
       drug.source == DrugSource.hrt ||
       catLow == 'endocrine') {
-    return const DrugBodyCompositionProfile(
+    return DrugBodyCompositionProfile(
       mode: BodyCompositionScalingMode.lipophilicComposite,
       adiposePartitionWeight: 0.45,
+      renalClearanceFraction: pathway.renalFraction,
+      phase2Conjugated: pathway.phase2Conjugated,
     );
   }
 
   // Moderate small-molecule default: slightly lipophilic yet conservative.
-  return const DrugBodyCompositionProfile(
+  return DrugBodyCompositionProfile(
     mode: BodyCompositionScalingMode.lipophilicComposite,
     adiposePartitionWeight: 0.32,
+    renalClearanceFraction: pathway.renalFraction,
+    phase2Conjugated: pathway.phase2Conjugated,
   );
 }
 
@@ -186,6 +305,7 @@ class UserPhysiology {
     this.albuminGL = kDefaultAlbuminGL,
     this.baselineShbgNmolL,
     this.ageYears,
+    this.ageBracket,
     this.cypPhenotypes = const {},
   });
 
@@ -213,8 +333,14 @@ class UserPhysiology {
   /// Optional user off-HRT / baseline SHBG concentration in `nmol/L` (`[5, 300]`).
   final double? baselineShbgNmolL;
 
-  /// Reserved age hook in years (`[10, 120]`) for future renal/SHBG refinement.
+  /// Optional exact age in years (`[10, 120]`). Takes precedence over
+  /// [ageBracket] when both are supplied.
   final double? ageYears;
+
+  /// Optional objective human developmental age bracket (§10.10, §20.11).
+  /// Used when [ageYears] is omitted for privacy-friendly developmental PK/SHBG
+  /// adjustment.
+  final AgeBracket? ageBracket;
 
   /// Reserved pharmacogenomic enzyme phenotype hooks for P3 M5
   /// (e.g., `{'CYP2D6': 'IM', 'CYP2C19': 'EM'}`).
@@ -268,6 +394,24 @@ class UserPhysiology {
       ? ageYears
       : null;
 
+  /// Effective continuous age (`yr`), resolving explicit [validAgeYears] first
+  /// and falling back to [ageBracket.representativeAgeYears].
+  double? get effectiveAgeYears =>
+      validAgeYears ?? ageBracket?.representativeAgeYears;
+
+  /// Effective objective developmental stage derived from [validAgeYears] or
+  /// directly from [ageBracket].
+  AgeBracket? get effectiveAgeBracket => validAgeYears != null
+      ? AgeBracket.fromAgeYears(validAgeYears)
+      : ageBracket;
+
+  /// True when effective age comes from a developmental bracket rather than an
+  /// exact numeric age.
+  bool get isAgeFromBracket => validAgeYears == null && ageBracket != null;
+
+  /// Whether either an exact age or a developmental age bracket is active.
+  bool get hasAge => effectiveAgeYears != null;
+
   /// Whether any body-composition input beyond raw weight is available.
   bool get hasBodyComposition =>
       validHeightCm != null ||
@@ -280,6 +424,7 @@ class UserPhysiology {
       (validAlbuminGL - kDefaultAlbuminGL).abs() > 1e-6 ||
       validBaselineShbgNmolL != null ||
       validAgeYears != null ||
+      ageBracket != null ||
       cypPhenotypes.isNotEmpty;
 
   /// Body Mass Index (`kg/m²`), or `null` when height is unset.
@@ -323,8 +468,9 @@ class UserPhysiology {
   /// Lean Body Mass / Fat-Free Mass (`kg`).
   ///
   /// Uses direct LBM override -> direct body fat % -> sex-neutral midpoint of
-  /// Janmahasatian et al. (2005) FFM from BMI. Returns `null` when no body
-  /// composition inputs exist.
+  /// Janmahasatian et al. (2005) FFM from BMI (with conservative
+  /// Deurenberg-aligned age sarcopenia/adiposity adjustment anchored at 30 yr
+  /// when age is provided). Returns `null` when no body-composition inputs exist.
   double? get leanBodyMassKg {
     final ov = validLeanBodyMassOverrideKg;
     if (ov != null) return ov;
@@ -342,7 +488,18 @@ class UserPhysiology {
       // Sex-neutral midpoint of Janmahasatian (2005) PopPK FFM equations.
       final ffmMale = 9270.0 * safeWeightKg / (6680.0 + 216.0 * b);
       final ffmFemale = 9270.0 * safeWeightKg / (8780.0 + 244.0 * b);
-      final neutral = 0.5 * (ffmMale + ffmFemale);
+      var neutral = 0.5 * (ffmMale + ffmFemale);
+      final age = effectiveAgeYears;
+      if (age != null) {
+        // Conservative ~0.20% body fat/year shift at constant BMI relative to
+        // 30 yr reference adult (Deurenberg 1991 / Gallagher 2000).
+        final deltaBf = (0.0020 * (age - kReferenceAgeYears)).clamp(
+          -0.04,
+          0.10,
+        );
+        final baseFatFrac = 1.0 - (neutral / safeWeightKg);
+        neutral = safeWeightKg * (1.0 - (baseFatFrac + deltaBf));
+      }
       return neutral.clamp(safeWeightKg * 0.30, safeWeightKg * 0.95);
     }
     return null;
@@ -370,6 +527,48 @@ class UserPhysiology {
     final lbm = leanBodyMassKg;
     if (lbm == null) return null;
     return 0.73 * lbm;
+  }
+
+  /// Age-dependent renal clearance multiplier anchored at [kReferenceAgeYears]
+  /// (`1.0` when age is omitted or `30 yr`). Captures mild adolescent peak GFR
+  /// and ~0.95%/yr healthy-aging GFR decline after age 30.
+  double ageRenalClearanceFactor() {
+    final age = effectiveAgeYears;
+    if (age == null) return 1.0;
+    if (age <= kReferenceAgeYears) {
+      return (1.0 + 0.003 * (kReferenceAgeYears - age)).clamp(1.0, 1.08);
+    }
+    return math.exp(-0.0095 * (age - kReferenceAgeYears)).clamp(0.40, 1.0);
+  }
+
+  /// Age-dependent hepatic clearance multiplier anchored at adult steady-state
+  /// (`25–35 yr` -> `1.0`). Reflects higher weight-normalized liver mass in
+  /// adolescence and ~0.60%/yr decline in hepatic perfusion / Phase I CYP
+  /// capacity after age 35 (with gentler ~0.25%/yr slope for Phase II
+  /// glucuronidation-dominated drugs such as lorazepam/oxazepam/lamotrigine).
+  double ageHepaticClearanceFactor({bool phase2Conjugated = false}) {
+    final age = effectiveAgeYears;
+    if (age == null) return 1.0;
+    if (age < 25.0) {
+      return (1.0 + 0.006 * (25.0 - age)).clamp(1.0, 1.12);
+    }
+    if (age <= 35.0) return 1.0;
+    if (phase2Conjugated) {
+      return math.exp(-0.0025 * (age - 35.0)).clamp(0.80, 1.0);
+    }
+    return math.exp(-0.0060 * (age - 35.0)).clamp(0.60, 1.0);
+  }
+
+  /// Blended age clearance multiplier weighted by [profile.renalClearanceFraction].
+  /// Returns `1.0` identically when age is omitted or equals `30 yr`.
+  double effectiveAgeClearanceFactor(DrugBodyCompositionProfile profile) {
+    if (!hasAge) return 1.0;
+    final fr = profile.renalClearanceFraction.clamp(0.0, 1.0);
+    final renal = ageRenalClearanceFactor();
+    final hepatic = ageHepaticClearanceFactor(
+      phase2Conjugated: profile.phase2Conjugated,
+    );
+    return (fr * renal + (1.0 - fr) * hepatic).clamp(0.40, 1.15);
   }
 
   /// Effective distribution weight (`kg`) for scaling a drug's `Vd = vdPerKg * W_vd`.
@@ -418,43 +617,55 @@ class UserPhysiology {
   }
 
   /// Computes the elimination rate constant multiplier (`k_e = CL / Vd`)
-  /// accounting for both optional allometric clearance scaling and
-  /// body-composition `CL / Vd` decoupling (e.g. prolonged lipophilic `t1/2`
-  /// at higher adiposity).
+  /// accounting for optional allometric clearance scaling, body-composition
+  /// `CL / Vd` decoupling, and age-related renal/hepatic clearance scaling.
   ///
   /// Reduces identically to `allometricWeight ? allometricClearanceFactor(W) : 1.0`
-  /// when body composition is absent or `profile.mode == totalWeight`.
+  /// when body composition and age are absent (or at reference `25% BF, 30 yr`).
   double effectiveEliminationRateFactor(
     DrugBodyCompositionProfile profile, {
     required bool allometricWeight,
     double refWeightKg = 70.0,
   }) {
     final w = safeWeightKg;
+    final ageCl = effectiveAgeClearanceFactor(profile);
+    final double base;
     if (!hasBodyComposition ||
         profile.mode == BodyCompositionScalingMode.totalWeight) {
-      return allometricWeight
+      base = allometricWeight
           ? allometricClearanceFactor(w, refWeightKg)
           : 1.0;
+    } else {
+      final wVd = effectiveVdWeightKg(profile);
+      final wCl = effectiveClearanceWeightKg();
+      final clToVdRatio = (wCl / wVd).clamp(0.45, 2.0);
+      base = allometricWeight
+          ? allometricClearanceFactor(wCl, refWeightKg) * clToVdRatio
+          : clToVdRatio;
     }
-    final wVd = effectiveVdWeightKg(profile);
-    final wCl = effectiveClearanceWeightKg();
-    final clToVdRatio = (wCl / wVd).clamp(0.45, 2.0);
-    if (allometricWeight) {
-      return allometricClearanceFactor(wCl, refWeightKg) * clToVdRatio;
-    }
-    return clToVdRatio;
+    if ((ageCl - 1.0).abs() <= 1e-12) return base;
+    return (base * ageCl).clamp(0.30, 2.20);
   }
 
   /// Effective Widmark ethanol distribution factor `r` scaled by Lean Body Mass
-  /// (Total Body Water) fraction. Returns [baseR] unchanged when body
-  /// composition is absent.
+  /// (Total Body Water) fraction, or by direct Watson-aligned age hydration
+  /// drift when only weight + age are provided. Returns [baseR] unchanged when
+  /// both body composition and age are absent.
   double effectiveWidmarkR({double baseR = 0.615}) {
     final safeBase = (baseR.isFinite && baseR > 0) ? baseR : 0.615;
-    if (!hasBodyComposition) return safeBase;
-    final lbm = leanBodyMassKg;
-    if (lbm == null) return safeBase;
-    const lbmRef = 1.0 - kReferenceBodyFatFraction;
-    return (safeBase * (lbm / safeWeightKg) / lbmRef).clamp(0.42, 0.82);
+    if (hasBodyComposition) {
+      final lbm = leanBodyMassKg;
+      if (lbm == null) return safeBase;
+      const lbmRef = 1.0 - kReferenceBodyFatFraction;
+      return (safeBase * (lbm / safeWeightKg) / lbmRef).clamp(0.42, 0.82);
+    }
+    final age = effectiveAgeYears;
+    if (age != null) {
+      final hydrationFactor = (1.0 - 0.0025 * (age - kReferenceAgeYears))
+          .clamp(0.75, 1.12);
+      return (safeBase * hydrationFactor).clamp(0.42, 0.82);
+    }
+    return safeBase;
   }
 
   UserPhysiology copyWith({
@@ -465,6 +676,7 @@ class UserPhysiology {
     double? albuminGL,
     Object? baselineShbgNmolL = _kUnset,
     Object? ageYears = _kUnset,
+    Object? ageBracket = _kUnset,
     Map<String, String>? cypPhenotypes,
   }) => UserPhysiology(
     weightKg: weightKg ?? this.weightKg,
@@ -480,6 +692,9 @@ class UserPhysiology {
         ? this.baselineShbgNmolL
         : baselineShbgNmolL as double?,
     ageYears: identical(ageYears, _kUnset) ? this.ageYears : ageYears as double?,
+    ageBracket: identical(ageBracket, _kUnset)
+        ? this.ageBracket
+        : ageBracket as AgeBracket?,
     cypPhenotypes: cypPhenotypes ?? this.cypPhenotypes,
   );
 
@@ -494,6 +709,7 @@ class UserPhysiology {
     if (validBaselineShbgNmolL != null)
       'baseline_shbg_nmol_l': validBaselineShbgNmolL,
     if (validAgeYears != null) 'age_years': validAgeYears,
+    if (ageBracket != null) 'age_bracket': ageBracket!.id,
     if (cypPhenotypes.isNotEmpty) 'cyp_phenotypes': cypPhenotypes,
   };
 
@@ -505,6 +721,14 @@ class UserPhysiology {
       for (final k in keys) {
         final v = json[k];
         if (v is num && v.isFinite) return v.toDouble();
+      }
+      return null;
+    }
+
+    String? readStr(List<String> keys) {
+      for (final k in keys) {
+        final v = json[k];
+        if (v is String && v.trim().isNotEmpty) return v.trim();
       }
       return null;
     }
@@ -541,6 +765,10 @@ class UserPhysiology {
         ? rawAge
         : null;
 
+    final bracket = AgeBracket.tryFromId(
+      readStr(const ['age_bracket', 'ageBracket']),
+    );
+
     final rawCyp = json['cyp_phenotypes'] ?? json['cypPhenotypes'];
     final cyp = <String, String>{};
     if (rawCyp is Map) {
@@ -561,6 +789,7 @@ class UserPhysiology {
       albuminGL: alb,
       baselineShbgNmolL: shbg,
       ageYears: age,
+      ageBracket: bracket,
       cypPhenotypes: cyp.isEmpty ? const {} : Map.unmodifiable(cyp),
     );
   }
@@ -576,6 +805,7 @@ class UserPhysiology {
         albuminGL != other.albuminGL ||
         baselineShbgNmolL != other.baselineShbgNmolL ||
         ageYears != other.ageYears ||
+        ageBracket != other.ageBracket ||
         cypPhenotypes.length != other.cypPhenotypes.length) {
       return false;
     }
@@ -594,6 +824,7 @@ class UserPhysiology {
     albuminGL,
     baselineShbgNmolL,
     ageYears,
+    ageBracket,
     Object.hashAllUnordered(
       cypPhenotypes.entries.map((e) => Object.hash(e.key, e.value)),
     ),
