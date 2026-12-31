@@ -63,6 +63,37 @@ double mgToDoseUnit(
   return amountMg;
 }
 
+/// Returns `true` when [unit] is a molar concentration unit (`pmol/L`,
+/// `nmol/L`, `µmol/L`, `umol/L`, or `mmol/L`).
+bool isMolarConcentrationUnit(String unit) {
+  switch (normalizeUnitKey(unit)) {
+    case 'pmol/l':
+    case 'nmol/l':
+    case 'µmol/l':
+    case 'umol/l':
+    case 'mmol/l':
+      return true;
+    default:
+      return false;
+  }
+}
+
+double? _molarScalePerMolPerL(String normalizedUnit) {
+  switch (normalizedUnit) {
+    case 'pmol/l':
+      return 1e12;
+    case 'nmol/l':
+      return 1e9;
+    case 'µmol/l':
+    case 'umol/l':
+      return 1e6;
+    case 'mmol/l':
+      return 1e3;
+    default:
+      return null;
+  }
+}
+
 double mgPerMlToUnitFactor(String unit, [double molecularWeight = 0]) {
   final u = normalizeUnitKey(unit);
   switch (u) {
@@ -96,27 +127,80 @@ double mgPerMlToUnitFactor(String unit, [double molecularWeight = 0]) {
     case 'µmol/l':
     case 'umol/l':
       return molecularWeight > 0 ? 1e6 / molecularWeight : 1e3;
+    case 'mmol/l':
+      return molecularWeight > 0 ? 1e3 / molecularWeight : 1.0;
     default:
       return 1e3;
   }
 }
 
+/// Attempts to convert concentration [value] from [fromUnit] to [toUnit].
+///
+/// Returns `null` when converting between a mass unit and a molar unit without
+/// a positive finite [molecularWeight] (g/mol), rather than falling back to a
+/// substance-specific molecular weight.
+double? tryConvertConcentration(
+  double value,
+  String fromUnit,
+  String toUnit, [
+  double molecularWeight = 0,
+]) {
+  if (!value.isFinite) return 0.0;
+  final fromKey = normalizeUnitKey(fromUnit);
+  final toKey = normalizeUnitKey(toUnit);
+  if (fromKey == toKey) return value;
+
+  final fromMolar = _molarScalePerMolPerL(fromKey);
+  final toMolar = _molarScalePerMolPerL(toKey);
+
+  // Pure molar <-> molar conversion does not require molecular weight.
+  if (fromMolar != null && toMolar != null) {
+    return (value / fromMolar) * toMolar;
+  }
+
+  // Crossing between mass and molar units strictly requires a positive MW.
+  if ((fromMolar != null) != (toMolar != null)) {
+    if (!molecularWeight.isFinite || molecularWeight <= 0) {
+      return null;
+    }
+    final fromFactor = mgPerMlToUnitFactor(fromKey, molecularWeight);
+    final toFactor = mgPerMlToUnitFactor(toKey, molecularWeight);
+    if (fromFactor <= 0) return value;
+    return (value / fromFactor) * toFactor;
+  }
+
+  // Pure mass <-> mass conversion does not depend on molecular weight.
+  final fromFactor = mgPerMlToUnitFactor(fromKey);
+  final toFactor = mgPerMlToUnitFactor(toKey);
+  if (fromFactor <= 0) return value;
+  return (value / fromFactor) * toFactor;
+}
+
+/// Converts concentration [value] from [fromUnit] to [toUnit].
+///
+/// Throws [ArgumentError] when converting between mass and molar concentration
+/// units with a missing or non-positive [molecularWeight].
 double convertConcentration(
   double value,
   String fromUnit,
   String toUnit, [
   double molecularWeight = 0,
 ]) {
-  if (!value.isFinite) return 0;
-  final fromKey = normalizeUnitKey(fromUnit);
-  final toKey = normalizeUnitKey(toUnit);
-  if (fromKey == toKey) return value;
-
-  final mw = molecularWeight > 0 ? molecularWeight : 272.38;
-  final fromFactor = mgPerMlToUnitFactor(fromKey, mw);
-  final toFactor = mgPerMlToUnitFactor(toKey, mw);
-  if (fromFactor <= 0) return value;
-  return (value / fromFactor) * toFactor;
+  final converted = tryConvertConcentration(
+    value,
+    fromUnit,
+    toUnit,
+    molecularWeight,
+  );
+  if (converted == null) {
+    throw ArgumentError.value(
+      molecularWeight,
+      'molecularWeight',
+      'Positive molecularWeight (g/mol) is required to convert between mass '
+          'and molar concentration units ("$fromUnit" -> "$toUnit").',
+    );
+  }
+  return converted;
 }
 
 ({String unit, double factor}) autoPickConcentrationUnit(

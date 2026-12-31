@@ -11,6 +11,8 @@ import 'therapeutic_range.dart'
         kBzdCautionLevel,
         kD2TherapeuticHigh,
         kD2TherapeuticLow,
+        kNetTherapeuticHigh,
+        kNetTherapeuticLow,
         kSertTherapeuticHigh,
         kSertTherapeuticLow,
         resolveOccupancyProfile,
@@ -152,6 +154,8 @@ class EffectSeries {
     this.therapeuticHigh,
     this.cautionLevel,
     this.pkGroupId,
+    this.isPartialAgonist = false,
+    this.isLinearPlasmaWindow = false,
   });
 
   final String drugId;
@@ -162,7 +166,9 @@ class EffectSeries {
   final List<double> timeH;
 
   /// Effective curve intensity (`0.0 .. 1.0`):
-  /// - For [PdMode.occupancy]: primary target occupancy `Occ(t) = U / (1 + U)`.
+  /// - For [PdMode.occupancy] (PET occupancy): `Occ(t) = U / (1 + U)`.
+  /// - For [PdMode.occupancy] ([isLinearPlasmaWindow] == true): linear plasma
+  ///   concentration ratio `C(t) / scaleTop` relative to therapeutic/toxic thresholds.
   /// - For [PdMode.acuteTolerance]: tolerance-modulated Hill effect.
   final List<double> intensity;
 
@@ -186,7 +192,8 @@ class EffectSeries {
   /// Secondary target occupancy `Occ_NET(t) = u_NET / (1 + u_NET)` in `[0, 1]`.
   final List<double> secondaryOccupancy;
 
-  /// Slow 14–28d steady-state clinical onset progression for SERT/occupancy drugs.
+  /// Slow 14–28d steady-state clinical onset progression for SERT/NET/D2 drugs
+  /// (empty for narrow-therapeutic-window mood stabilizers).
   final List<double> clinicalOnset;
 
   /// Baseline `EC50` or `IC50` in matched PK display units (when PK-coupled).
@@ -213,19 +220,27 @@ class EffectSeries {
   /// Constituent molecule display names when [isMergedTarget] is true.
   final List<String> memberNames;
 
-  /// Lower bound of the therapeutic occupancy window (`0.70` SERT / `0.60` D2).
+  /// Lower bound of the therapeutic occupancy or linear plasma window.
   final double? therapeuticLow;
 
-  /// Upper bound of the therapeutic occupancy window (`0.85` SERT / `0.80` D2).
+  /// Upper bound of the therapeutic occupancy or linear plasma window.
   final double? therapeuticHigh;
 
-  /// High-sedation / overdose caution threshold (e.g. `0.85` for `GABA / BZD`).
+  /// High-sedation / overdose or toxicity caution threshold.
   final double? cautionLevel;
 
   /// Canonical PK moiety `groupId` when [isPkCoupled] is true, used by
   /// [buildTargetEffectChartSeries] to deduplicate salts/esters sharing the
   /// same combined plasma curve.
   final String? pkGroupId;
+
+  /// True for D2 partial agonists (aripiprazole, brexpiprazole).
+  final bool isPartialAgonist;
+
+  /// True for narrow-therapeutic-window mood stabilizers & non-SERT TDM agents
+  /// normalized linearly against plasma therapeutic/toxic bounds instead of
+  /// Langmuir receptor saturation.
+  final bool isLinearPlasmaWindow;
 
   /// Convenience alias: true when operating in target-occupancy mode (no acute tolerance).
   bool get isMaintenance => pdMode == PdMode.occupancy;
@@ -962,6 +977,9 @@ List<double> _integrateClinicalOnset(List<double> timeH, List<double> occ) {
   double ic50Primary,
   double windowLow,
   double windowHigh,
+  double? cautionLevel,
+  bool isPartialAgonist,
+  bool isLinearPlasmaWindow,
 })
 _computeOccupancyProfile({
   required DrugRecord drug,
@@ -972,14 +990,91 @@ _computeOccupancyProfile({
   final pkUnit = pk.displayUnit.isNotEmpty ? pk.displayUnit : 'mg/L';
   final occProfile = resolveOccupancyProfile(drug);
 
+  final n = math.min(pk.timeH.length, pk.concentrations.length);
+  final grid = List<double>.generate(n, (i) => pk.timeH[i]);
+  final plasma = List<double>.generate(
+    n,
+    (i) => math.max(0.0, pk.concentrations[i]),
+  );
+
+  // Narrow-therapeutic-window mood stabilizers (lithium, valproate,
+  // carbamazepine, lamotrigine) and non-SERT atypical agents (mirtazapine,
+  // bupropion) with curated AGNP TDM plasma ranges use linear plasma
+  // normalization against therapeutic/toxicity thresholds instead of
+  // Langmuir saturation (which otherwise masks lethal lithium levels) and
+  // bypass SERT 5-day neuroadaptation lag for mood stabilizers.
+  if (occProfile == null) {
+    final txRange = resolveTherapeuticRange(drug);
+    if (txRange != null && txRange.midMin > 0 && txRange.midMax > txRange.midMin) {
+      final midMinConv = convertConcentration(
+        txRange.midMin,
+        txRange.unit,
+        pkUnit,
+        drug.molecularWeight,
+      );
+      final midMaxConv = convertConcentration(
+        txRange.midMax,
+        txRange.unit,
+        pkUnit,
+        drug.molecularWeight,
+      );
+      final highMaxConv = convertConcentration(
+        txRange.highMax,
+        txRange.unit,
+        pkUnit,
+        drug.molecularWeight,
+      );
+      final scaleTop = math.max(
+        highMaxConv > 0 ? highMaxConv : midMaxConv * 1.25,
+        midMaxConv * 1.05,
+      );
+      final safeScaleTop = scaleTop.isFinite && scaleTop > 1e-9 ? scaleTop : 1.0;
+      final winLow = (midMinConv / safeScaleTop).clamp(0.05, 0.90);
+      final winHigh = (midMaxConv / safeScaleTop).clamp(winLow + 0.05, 0.95);
+      final caution = targetGroup == PdTargetGroup.moodStabilizer
+          ? (highMaxConv / safeScaleTop).clamp(winHigh, 1.0)
+          : null;
+      final drivePri = List<double>.generate(
+        n,
+        (i) => midMaxConv > 1e-9 ? plasma[i] / midMaxConv : 0.0,
+      );
+      final linearVals = List<double>.generate(
+        n,
+        (i) => (plasma[i] / safeScaleTop).clamp(0.0, 1.0),
+      );
+      return (
+        timeH: grid,
+        occupancy: linearVals,
+        normalizedDrive: drivePri,
+        secondaryDrive: const <double>[],
+        secondaryOccupancy: const <double>[],
+        clinicalOnset: targetGroup == PdTargetGroup.moodStabilizer
+            ? const <double>[]
+            : _integrateClinicalOnset(grid, linearVals),
+        plasmaConc: plasma,
+        ic50Primary: midMaxConv > 1e-9 ? midMaxConv : 1.0,
+        windowLow: winLow,
+        windowHigh: winHigh,
+        cautionLevel: caution,
+        isPartialAgonist: false,
+        isLinearPlasmaWindow: true,
+      );
+    }
+  }
+
   double ic50Pri;
   double? ic50Sec;
-  var winLow = targetGroup == PdTargetGroup.d2
-      ? kD2TherapeuticLow
-      : kSertTherapeuticLow;
-  var winHigh = targetGroup == PdTargetGroup.d2
-      ? kD2TherapeuticHigh
-      : kSertTherapeuticHigh;
+  var winLow = switch (targetGroup) {
+    PdTargetGroup.d2 => kD2TherapeuticLow,
+    PdTargetGroup.net => kNetTherapeuticLow,
+    _ => kSertTherapeuticLow,
+  };
+  var winHigh = switch (targetGroup) {
+    PdTargetGroup.d2 => kD2TherapeuticHigh,
+    PdTargetGroup.net => kNetTherapeuticHigh,
+    _ => kSertTherapeuticHigh,
+  };
+  final isPartialAgonist = occProfile?.isPartialAgonist ?? false;
 
   if (occProfile != null && occProfile.primaryIc50 > 0) {
     ic50Pri = convertConcentration(
@@ -999,34 +1094,18 @@ _computeOccupancyProfile({
     winLow = occProfile.windowLow;
     winHigh = occProfile.windowHigh;
   } else {
-    // Fallback for mood stabilizers / uncurated occupancy drugs: map AGNP
-    // midMin -> 70% occupancy (`IC50 = midMin * (1 - 0.70) / 0.70`).
-    final txRange = resolveTherapeuticRange(drug);
-    if (txRange != null && txRange.midMin > 0) {
-      final midMin = convertConcentration(
-        txRange.midMin,
-        txRange.unit,
-        pkUnit,
-        drug.molecularWeight,
-      );
-      ic50Pri = midMin * ((1.0 - winLow) / winLow);
-    } else {
-      final ec50Est = estimateSubstanceEc50(
-        drug: drug,
-        pk: pk,
-        weightKg: weightKg,
-      );
-      ic50Pri = ec50Est * ((1.0 - winLow) / winLow);
-    }
+    final ec50Est = estimateSubstanceEc50(
+      drug: drug,
+      pk: pk,
+      weightKg: weightKg,
+    );
+    ic50Pri = ec50Est * ((1.0 - winLow) / winLow);
   }
   if (!ic50Pri.isFinite || ic50Pri <= 1e-9) ic50Pri = 1.0;
   if (ic50Sec != null && (!ic50Sec.isFinite || ic50Sec <= 1e-9)) {
     ic50Sec = null;
   }
 
-  final n = math.min(pk.timeH.length, pk.concentrations.length);
-  final grid = List<double>.generate(n, (i) => pk.timeH[i]);
-  final plasma = List<double>.generate(n, (i) => math.max(0.0, pk.concentrations[i]));
   final drivePri = List<double>.filled(n, 0.0);
   final occPri = List<double>.filled(n, 0.0);
   final driveSec = ic50Sec != null ? List<double>.filled(n, 0.0) : const <double>[];
@@ -1044,7 +1123,9 @@ _computeOccupancyProfile({
     }
   }
 
-  final onset = _integrateClinicalOnset(grid, occPri);
+  final onset = targetGroup == PdTargetGroup.moodStabilizer
+      ? const <double>[]
+      : _integrateClinicalOnset(grid, occPri);
   return (
     timeH: grid,
     occupancy: occPri,
@@ -1056,6 +1137,9 @@ _computeOccupancyProfile({
     ic50Primary: ic50Pri,
     windowLow: winLow,
     windowHigh: winHigh,
+    cautionLevel: null,
+    isPartialAgonist: isPartialAgonist,
+    isLinearPlasmaWindow: false,
   );
 }
 
@@ -1174,7 +1258,10 @@ List<EffectSeries> simulateEffectSeries(
             targetGroup: targetGroup,
             therapeuticLow: profile.windowLow,
             therapeuticHigh: profile.windowHigh,
+            cautionLevel: profile.cautionLevel,
             pkGroupId: canonicalPkGroup,
+            isPartialAgonist: profile.isPartialAgonist,
+            isLinearPlasmaWindow: profile.isLinearPlasmaWindow,
           ),
         );
         continue;
@@ -1261,6 +1348,7 @@ List<EffectSeries> simulateEffectSeries(
       (i) => math.min(1.0, math.max(0.0, 1.0 - survival[i])),
     );
 
+    final fallbackOccProf = resolveOccupancyProfile(drug);
     series.add(
       EffectSeries(
         drugId: drug.drugId,
@@ -1275,16 +1363,23 @@ List<EffectSeries> simulateEffectSeries(
         pdMode: pdMode,
         targetGroup: targetGroup,
         therapeuticLow: pdMode == PdMode.occupancy
-            ? (targetGroup == PdTargetGroup.d2
-                  ? kD2TherapeuticLow
-                  : kSertTherapeuticLow)
+            ? (fallbackOccProf?.windowLow ??
+                  switch (targetGroup) {
+                    PdTargetGroup.d2 => kD2TherapeuticLow,
+                    PdTargetGroup.net => kNetTherapeuticLow,
+                    _ => kSertTherapeuticLow,
+                  })
             : null,
         therapeuticHigh: pdMode == PdMode.occupancy
-            ? (targetGroup == PdTargetGroup.d2
-                  ? kD2TherapeuticHigh
-                  : kSertTherapeuticHigh)
+            ? (fallbackOccProf?.windowHigh ??
+                  switch (targetGroup) {
+                    PdTargetGroup.d2 => kD2TherapeuticHigh,
+                    PdTargetGroup.net => kNetTherapeuticHigh,
+                    _ => kSertTherapeuticHigh,
+                  })
             : null,
         cautionLevel: caution,
+        isPartialAgonist: fallbackOccProf?.isPartialAgonist ?? false,
       ),
     );
   }
