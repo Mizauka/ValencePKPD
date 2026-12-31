@@ -75,7 +75,6 @@ class DrugConcentrationPoint {
   /// apparent (flip-flop / release-limited) half-life, excluded from
   /// clearance calibration (see `SimulationOutput.halfLifeApparent`).
   final bool halfLifeApparent;
-
   bool get hasCalibration => calibrated != null;
   double get effective => calibrated ?? predicted;
 }
@@ -214,7 +213,6 @@ class PharmacologicalSnapshot {
   /// as systemic elimination.
   bool get anyHalfLifeApparent =>
       concentrations.any((c) => c.halfLifeApparent);
-
   /// True when any calibrated concentration lacks an uncertainty band
   /// (deterministic point-ratio calibration): its point estimate must not be
   /// presented with a zero-width "certainty" interval.
@@ -300,15 +298,16 @@ PharmacologicalSnapshot buildPharmacologicalSnapshotAt({
             interpolateConcentration(r.timeH, r.concentrations, epochH) ?? 0.0;
         final band =
             calibrationBands[r.drugName] ?? calibrationBands[r.groupId];
-        final bandUsable =
-            band != null && band.calibrated.length == r.timeH.length;
-        final calibrated = bandUsable
-            ? interpolateConcentration(r.timeH, band!.calibrated, epochH)
+        final usableBand =
+            band != null && band.calibrated.length == r.timeH.length
+            ? band
+            : null;
+        final calibrated = usableBand != null
+            ? interpolateConcentration(r.timeH, usableBand.calibrated, epochH)
             : null;
         // Only expose CI bounds for a genuine uncertainty band; a
         // deterministic ratio band's zero-width intervals stay hidden.
-        final hasBand =
-            band != null && bandUsable && band.hasUncertaintyBand;
+        final hasBand = usableBand != null && usableBand.hasUncertaintyBand;
         double? ciAt(List<double> series) =>
             (hasBand && series.length == r.timeH.length)
             ? interpolateConcentration(r.timeH, series, epochH)

@@ -1350,7 +1350,6 @@ class SimulationOutput {
   /// scaling do not move it. Consumers should surface this so a fitted
   /// clearance is not read as identified from the terminal slope.
   final bool halfLifeApparent;
-
   /// Optional potency-weighted active metabolite concentration trajectory
   /// aligned with [timeH] (already included in total active-moiety
   /// [concentrations] when present).

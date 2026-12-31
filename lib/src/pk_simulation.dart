@@ -903,13 +903,17 @@ SimulationOutput? _simulateGroup({
     final hlStretch = (itemAllo.isFinite && itemAllo > 1e-6 && itemAllo < 1.0)
         ? (1.0 / itemAllo)
         : 1.0;
+    final parentHlStretch =
+        (hl > 0 && item.drug.isHalfLifeApparentForRoute(route))
+        ? 1.0
+        : hlStretch;
     final estHalfLife =
         (hl > 0
             ? hl
             : (beta > 0
                   ? math.ln2 / beta
                   : (kClear > 0 ? math.ln2 / kClear : 0.0))) *
-        hlStretch;
+        parentHlStretch;
     if (estHalfLife.isFinite && estHalfLife > maxHalfLifeH) {
       maxHalfLifeH = estHalfLife;
     }
