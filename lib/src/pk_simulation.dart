@@ -708,9 +708,11 @@ SimulationOutput? _simulateGroup({
       drug.drugId,
       () => _computeMolarFactor(drug, drugsById),
     );
-    final drugBodyComp = resolveDrugBodyCompositionProfile(drug);
+    // Systemic Vd and elimination rate k_e = CL / Vd both belong to the
+    // active moiety (`parentBodyComp`) so prodrug esters sharing a group keep
+    // CL = k_e * Vd conserved even when esters specify their own `log_p`.
     final alloFactor = physiology.effectiveEliminationRateFactor(
-      drugBodyComp,
+      parentBodyComp,
       allometricWeight: drug.allometricWeight,
     );
 
@@ -721,7 +723,10 @@ SimulationOutput? _simulateGroup({
       ex,
       wearH,
       alloFactor,
-      effectiveVdWeightKg,
+      // Pass raw `weightKg` (not `effectiveVdWeightKg`): `alloFactor` already
+      // incorporates `W_cl / W_vd`, avoiding quadratic `W_vd^2` scaling in
+      // `biExponentialAmount` when `cl_l_per_h` is set without `w_slow`.
+      weightKg,
     );
     kernelCache[cacheKey] = built;
     return built;
@@ -736,9 +741,8 @@ SimulationOutput? _simulateGroup({
       drug.drugId,
       () => _computeMolarFactor(drug, drugsById),
     );
-    final drugBodyComp = resolveDrugBodyCompositionProfile(drug);
     final alloFactor = physiology.effectiveEliminationRateFactor(
-      drugBodyComp,
+      parentBodyComp,
       allometricWeight: drug.allometricWeight,
     );
     final built = _buildActiveMetaboliteKernel(
@@ -805,15 +809,24 @@ SimulationOutput? _simulateGroup({
     final hl = rp?['half_life'] ?? item.drug.parameters['half_life'] ?? 0.0;
     final kClear = rp?['k_clear'] ?? item.drug.parameters['k_clear'] ?? 0.0;
     final beta = rp?['beta'] ?? item.drug.parameters['beta'] ?? 0.0;
-    final estHalfLife = hl > 0
-        ? hl
-        : (beta > 0
-              ? math.ln2 / beta
-              : (kClear > 0 ? math.ln2 / kClear : 0.0));
+    final itemAllo = physiology.effectiveEliminationRateFactor(
+      parentBodyComp,
+      allometricWeight: item.drug.allometricWeight,
+    );
+    final hlStretch = (itemAllo.isFinite && itemAllo > 1e-6 && itemAllo < 1.0)
+        ? (1.0 / itemAllo)
+        : 1.0;
+    final estHalfLife =
+        (hl > 0
+            ? hl
+            : (beta > 0
+                  ? math.ln2 / beta
+                  : (kClear > 0 ? math.ln2 / kClear : 0.0))) *
+        hlStretch;
     if (estHalfLife.isFinite && estHalfLife > maxHalfLifeH) {
       maxHalfLifeH = estHalfLife;
     }
-    final metHl = item.drug.activeMetabolite?.halfLife ?? 0.0;
+    final metHl = (item.drug.activeMetabolite?.halfLife ?? 0.0) * hlStretch;
     if (metHl.isFinite && metHl > maxHalfLifeH) {
       maxHalfLifeH = metHl;
     }

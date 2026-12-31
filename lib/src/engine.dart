@@ -247,11 +247,25 @@ class ValenceEngine {
       isCalibrated = true;
     }
 
+    SimulationOutput? effectiveT = tSim;
+    if (tSim != null) {
+      final tBand =
+          calibrationBands?[tSim.drugName] ??
+          calibrationBands?[tSim.groupId] ??
+          getCalibrationBand(tSim);
+      if (tBand != null && tBand.calibrated.length == tSim.timeH.length) {
+        effectiveT = applyCalibrationsToSimulationOutputs(
+          [tSim],
+          {tSim.drugName: tBand},
+        ).first;
+      }
+    }
+
     return predictE2HrtShbg(
       doses: _doses,
       drugsById: _drugs,
       e2Simulation: effectiveE2,
-      tSimulation: tSim,
+      tSimulation: effectiveT,
       physiology: _physiology,
       labResults: _labResults,
       nowH: nowH,

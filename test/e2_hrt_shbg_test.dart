@@ -341,5 +341,281 @@ void main() {
       expect(snap.e2Shbg!.shbgNmolL, closeTo(anchored.currentShbgNmolL, 1e-6));
       expect(snap.e2Shbg!.isLabAnchored, isTrue);
     });
+
+    test(
+      'explicit bodyFatPercent overrides BMI in computeAdiposityShbgFactor and custom baseline clears adiposityShbgFactor',
+      () {
+        // High BMI (27.8) muscular user with low explicit body fat (12%)
+        const muscular = UserPhysiology(
+          weightKg: 85.0,
+          heightCm: 175.0,
+          bodyFatPercent: 12.0,
+        );
+        const bmiOnlySameWtHt = UserPhysiology(
+          weightKg: 85.0,
+          heightCm: 175.0,
+        );
+        expect(computeAdiposityShbgFactor(bmiOnlySameWtHt), lessThan(0.90));
+        expect(computeAdiposityShbgFactor(muscular), greaterThan(1.20));
+
+        // When baselineShbgNmolL is explicitly set, returned adiposityShbgFactor == 1.0
+        final e2 = _makeOralSublingualE2();
+        final drugs = {e2.drugId: e2};
+        final doses = [
+          for (var day = 0; day < 7; day++)
+            DoseRecord(
+              doseId: 'cb_$day',
+              drugId: 'hrt_e2',
+              doseAmount: 4.0,
+              timestamp: 1000.0 + day * 24.0,
+              route: 'oral',
+            ),
+        ];
+        final physCustom = muscular.copyWith(baselineShbgNmolL: 50.0);
+        final sim = simulatePk(
+          doses: doses,
+          drugsById: drugs,
+          physiology: physCustom,
+        ).first;
+        final pred = predictE2HrtShbg(
+          doses: doses,
+          drugsById: drugs,
+          e2Simulation: sim,
+          physiology: physCustom,
+          nowH: 1000.0 + 6 * 24.0 + 6.0,
+        )!;
+        expect(pred.baselineShbgNmolL, closeTo(50.0, 1e-6));
+        expect(pred.adiposityShbgFactor, closeTo(1.0, 1e-9));
+      },
+    );
+
+    test(
+      'Bateman portal pool is strictly causal, preserves slow-ka oral EV past 48h, and excludes pre-dose pad from steady-state',
+      () {
+        final oralEv = DrugRecord.fromRawJson({
+          'drug_id': 'hrt_ev',
+          'name': 'Estradiol Valerate',
+          'category': 'Endocrine',
+          'model_type': 'multi_compartment',
+          'group_id': 'E2',
+          'dose_unit': 'mg',
+          'display_unit': 'pg/mL',
+          'molecular_weight': 356.5,
+          'depot_model': true,
+          'allometric_weight': true,
+          'routes': [
+            {'route': 'oral', 'unit': 'mg'},
+          ],
+          'parameters': {
+            'half_life': -1,
+            'volume_of_distribution': 2.0,
+            'equivalence_factor': 0.764,
+            'oral_ka': 0.05,
+            'oral_k2': 0.0,
+            'oral_ke': 0.41,
+            'oral_bioavailability': 0.03,
+          },
+        });
+        final drugs = {oralEv.drugId: oralEv};
+        final doses = [
+          const DoseRecord(
+            doseId: 'ev_0',
+            drugId: 'hrt_ev',
+            doseAmount: 4.0,
+            timestamp: 1000.0,
+            route: 'oral',
+          ),
+          const DoseRecord(
+            doseId: 'ev_1',
+            drugId: 'hrt_ev',
+            doseAmount: 4.0,
+            timestamp: 1024.0,
+            route: 'oral',
+          ),
+        ];
+        final sim = simulatePk(
+          doses: doses,
+          drugsById: drugs,
+          weightKg: 60.0,
+        ).first;
+        final pred = predictE2HrtShbg(
+          doses: doses,
+          drugsById: drugs,
+          e2Simulation: sim,
+          nowH: 1048.0,
+        )!;
+
+        // Strictly causal: no pre-dose SHBG jump at or before first dose
+        expect(
+          pred.interpolateAt(999.0).shbgNmolL,
+          closeTo(pred.baselineShbgNmolL, 1e-6),
+        );
+        expect(
+          pred.interpolateAt(1000.0).shbgNmolL,
+          closeTo(pred.baselineShbgNmolL, 1e-6),
+        );
+
+        // New-starter steady-state SHBG (after 48h of 4 mg/d oral EV) is not
+        // diluted by the 24h pre-dose simulation pad
+        expect(pred.steadyStateShbgNmolL, greaterThan(110.0));
+      },
+    );
+
+    test(
+      'CPA modulation is strictly causal, future doses do not leak, and out-of-window SHBG labs are ignored',
+      () {
+        final e2 = _makeOralSublingualE2();
+        final ev = _makeInjectionEv();
+        final cpa = DrugRecord.fromRawJson({
+          'drug_id': 'hrt_cpa',
+          'name': 'Cyproterone Acetate',
+          'category': 'Endocrine',
+          'model_type': 'bi_exponential',
+          'group_id': 'CPA',
+          'dose_unit': 'mg',
+          'display_unit': 'ng/mL',
+          'molecular_weight': 416.94,
+          'depot_model': false,
+          'routes': [
+            {'route': 'oral', 'unit': 'mg'},
+          ],
+          'parameters': {
+            'half_life': 43.9,
+            'volume_of_distribution': 14.0,
+            'ka': 0.5,
+            'bioavailability': 0.88,
+            'alpha': 0.25,
+            'beta': 0.015789,
+            'w_fast': 5.2786,
+            'w_slow': 0.719235,
+          },
+        });
+        final drugs = {e2.drugId: e2, ev.drugId: ev, cpa.drugId: cpa};
+
+        final baseDoses = [
+          for (var day = 0; day < 28; day++)
+            DoseRecord(
+              doseId: 'e2_$day',
+              drugId: 'hrt_e2',
+              doseAmount: 4.0,
+              timestamp: 1000.0 + day * 24.0,
+              route: 'oral',
+            ),
+        ];
+        final nowH = 1000.0 + 27 * 24.0 + 6.0;
+        final e2Sim = simulatePk(
+          doses: baseDoses,
+          drugsById: drugs,
+          weightKg: 60.0,
+        ).first;
+
+        final withoutCpa = predictE2HrtShbg(
+          doses: baseDoses,
+          drugsById: drugs,
+          e2Simulation: e2Sim,
+          nowH: nowH,
+        )!;
+
+        // Adding CPA starting at day 20 must NOT retroactively alter day 10 SHBG,
+        // and a future CPA dose at nowH + 12h must NOT alter currentShbgNmolL.
+        final withLateCpa = [
+          ...baseDoses,
+          for (var day = 20; day < 28; day++)
+            DoseRecord(
+              doseId: 'cpa_$day',
+              drugId: 'hrt_cpa',
+              doseAmount: 12.5,
+              timestamp: 1000.0 + day * 24.0,
+              route: 'oral',
+            ),
+        ];
+        final predLateCpa = predictE2HrtShbg(
+          doses: withLateCpa,
+          drugsById: drugs,
+          e2Simulation: e2Sim,
+          nowH: nowH,
+        )!;
+        final day10 = 1000.0 + 10 * 24.0;
+        expect(
+          predLateCpa.interpolateAt(day10).shbgNmolL,
+          closeTo(withoutCpa.interpolateAt(day10).shbgNmolL, 1e-6),
+        );
+        expect(predLateCpa.currentShbgNmolL, lessThan(withoutCpa.currentShbgNmolL));
+
+        final withFutureCpa = [
+          ...baseDoses,
+          DoseRecord(
+            doseId: 'cpa_future',
+            drugId: 'hrt_cpa',
+            doseAmount: 12.5,
+            timestamp: nowH + 12.0,
+            route: 'oral',
+          ),
+        ];
+        final predFutureCpa = predictE2HrtShbg(
+          doses: withFutureCpa,
+          drugsById: drugs,
+          e2Simulation: e2Sim,
+          nowH: nowH,
+        )!;
+        expect(
+          predFutureCpa.currentShbgNmolL,
+          closeTo(withoutCpa.currentShbgNmolL, 1e-6),
+        );
+
+        // Out-of-window historical (before grid.first) & future SHBG labs are ignored
+        final withOutOfWindowLabs = predictE2HrtShbg(
+          doses: baseDoses,
+          drugsById: drugs,
+          e2Simulation: e2Sim,
+          nowH: nowH,
+          labResults: [
+            LabResult(
+              id: 'ancient-shbg',
+              timeH: e2Sim.timeH.first - 240.0,
+              concValue: 180.0,
+              unit: 'nmol/L',
+              groupId: 'SHBG',
+            ),
+            LabResult(
+              id: 'future-shbg',
+              timeH: nowH + 24.0,
+              concValue: 200.0,
+              unit: 'nmol/L',
+              groupId: 'SHBG',
+            ),
+          ],
+        )!;
+        expect(withOutOfWindowLabs.isLabAnchored, isFalse);
+        expect(withOutOfWindowLabs.labAnchorCount, 0);
+        expect(
+          withOutOfWindowLabs.currentShbgNmolL,
+          closeTo(withoutCpa.currentShbgNmolL, 1e-6),
+        );
+
+        // Months after stopping E2 (well past grid.last), SHBG must decay back
+        // to baseline instead of freezing at grid.last, and Free E2 must be 0.
+        final monthsLaterH = e2Sim.timeH.last + 24.0 * 90.0;
+        final washedOut = predictE2HrtShbg(
+          doses: baseDoses,
+          drugsById: drugs,
+          e2Simulation: e2Sim,
+          nowH: monthsLaterH,
+        )!;
+        expect(washedOut.currentTotalE2PgMl, closeTo(0.0, 1e-9));
+        expect(
+          washedOut.currentShbgNmolL,
+          closeTo(washedOut.baselineShbgNmolL, 0.2),
+        );
+        expect(
+          washedOut.steadyStateShbgNmolL,
+          closeTo(washedOut.baselineShbgNmolL, 0.2),
+        );
+        expect(
+          withoutCpa.interpolateAt(monthsLaterH).shbgNmolL,
+          closeTo(withoutCpa.baselineShbgNmolL, 0.2),
+        );
+      },
+    );
   });
 }

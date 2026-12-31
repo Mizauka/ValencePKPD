@@ -339,5 +339,166 @@ void main() {
       expect(restored.getPhysiology().albuminGL, closeTo(42.0, 1e-9));
       expect(restored.getPhysiology().baselineShbgNmolL, closeTo(52.0, 1e-9));
     });
+
+    test(
+      'bi_exponential with cl_l_per_h conserves AUC without quadratic W_vd scaling and extends high-BF lipophilic tail',
+      () {
+        final biExp = DrugRecord.fromRawJson({
+          'drug_id': 'test_biexp_cl',
+          'name': 'Test BiExp',
+          'category': 'Benzodiazepine',
+          'ddi_class': 'benzodiazepine',
+          'model_type': 'bi_exponential',
+          'group_id': 'TestBiExp',
+          'dose_unit': 'mg',
+          'display_unit': 'mg/L',
+          'molecular_weight': 300.0,
+          'depot_model': false,
+          'allometric_weight': false,
+          'routes': [
+            {'route': 'oral', 'unit': 'mg'},
+          ],
+          'parameters': {
+            'half_life': 40.0,
+            'volume_of_distribution': 10.0,
+            'cl_l_per_h': 10.0,
+            'ka': 0.8,
+            'bioavailability': 1.0,
+            'alpha': 0.25,
+            'beta': 0.0173,
+            'w_fast': 2.0,
+          },
+        });
+        final doses = [
+          const DoseRecord(
+            doseId: 'b1',
+            drugId: 'test_biexp_cl',
+            doseAmount: 100.0,
+            timestamp: 100.0,
+            route: 'oral',
+          ),
+        ];
+
+        const refPhys = UserPhysiology(weightKg: 80.0, bodyFatPercent: 25.0);
+        const highBfPhys = UserPhysiology(weightKg: 80.0, bodyFatPercent: 40.0);
+
+        final refOut = simulatePk(
+          doses: doses,
+          drugsById: {biExp.drugId: biExp},
+          physiology: refPhys,
+        ).first;
+        final highOut = simulatePk(
+          doses: doses,
+          drugsById: {biExp.drugId: biExp},
+          physiology: highBfPhys,
+        ).first;
+
+        double trapz(List<double> t, List<double> c) {
+          var s = 0.0;
+          for (var i = 1; i < t.length; i++) {
+            s += 0.5 * (c[i - 1] + c[i]) * (t[i] - t[i - 1]);
+          }
+          return s;
+        }
+
+        final aucRef = trapz(refOut.timeH, refOut.concentrations);
+        final aucHigh = trapz(highOut.timeH, highOut.concentrations);
+
+        // True AUC = Dose / CL_eff, where CL_eff = 10.0 * (W_cl / W).
+        // Must NOT be distorted by W_vd / W_cl!
+        final expectedRef = 100.0 / 10.0; // 10.0 mg*h/L
+        final expectedHigh =
+            100.0 / (10.0 * (highBfPhys.effectiveClearanceWeightKg() / 80.0));
+        expect(aucRef, closeTo(expectedRef, expectedRef * 0.03));
+        expect(aucHigh, closeTo(expectedHigh, expectedHigh * 0.03));
+
+        // High BF lengthens lipophilic half-life -> simulation horizon must extend
+        expect(highOut.timeH.last, greaterThan(refOut.timeH.last + 48.0));
+      },
+    );
+
+    test(
+      'prodrug ester sharing active-moiety group scales Vd and ke consistently from parent profile',
+      () {
+        final parentE2 = DrugRecord.fromRawJson({
+          'drug_id': 'hrt_e2',
+          'name': 'Estradiol',
+          'category': 'Endocrine',
+          'model_type': 'one_compartment',
+          'group_id': 'E2',
+          'dose_unit': 'mg',
+          'display_unit': 'pg/mL',
+          'molecular_weight': 272.38,
+          'depot_model': false,
+          'allometric_weight': true,
+          'log_p': 4.0,
+          'routes': [
+            {'route': 'oral', 'unit': 'mg'},
+          ],
+          'parameters': {
+            'half_life': 1.69,
+            'volume_of_distribution': 2.0,
+            'ka': 0.32,
+            'bioavailability': 0.03,
+            'k_clear': 0.41,
+          },
+        });
+        Map<String, dynamic> esterRaw(double? logP) => {
+          'drug_id': 'hrt_ev',
+          'name': 'Estradiol Valerate',
+          'category': 'Endocrine',
+          'model_type': 'multi_compartment',
+          'group_id': 'E2',
+          'dose_unit': 'mg',
+          'display_unit': 'pg/mL',
+          'molecular_weight': 356.5,
+          'depot_model': true,
+          'allometric_weight': true,
+          if (logP != null) 'log_p': logP,
+          'routes': [
+            {'route': 'injection', 'unit': 'mg'},
+          ],
+          'parameters': {
+            'half_life': -1,
+            'volume_of_distribution': 2.0,
+            'equivalence_factor': 0.764,
+            'frac_fast': 0.4,
+            'k1_fast': 0.0216,
+            'k1_slow': 0.0138,
+            'hydrolysis_k2': 0.07,
+            'formation_frac': 0.0623,
+            'depot_clearance': 0.041,
+          },
+        };
+        final evDefault = DrugRecord.fromRawJson(esterRaw(null));
+        final evHighLogP = DrugRecord.fromRawJson(esterRaw(6.4));
+        const phys = UserPhysiology(weightKg: 80.0, bodyFatPercent: 38.0);
+        final doses = [
+          const DoseRecord(
+            doseId: 'i1',
+            drugId: 'hrt_ev',
+            doseAmount: 5.0,
+            timestamp: 100.0,
+            route: 'injection',
+          ),
+        ];
+
+        final simA = simulatePk(
+          doses: doses,
+          drugsById: {parentE2.drugId: parentE2, evDefault.drugId: evDefault},
+          physiology: phys,
+        ).first;
+        final simB = simulatePk(
+          doses: doses,
+          drugsById: {parentE2.drugId: parentE2, evHighLogP.drugId: evHighLogP},
+          physiology: phys,
+        ).first;
+
+        expect(simA.concentrations.length, simB.concentrations.length);
+        for (var i = 0; i < simA.concentrations.length; i++) {
+          expect(simB.concentrations[i], closeTo(simA.concentrations[i], 1e-12));
+        }
+      },
+    );
   });
 }
