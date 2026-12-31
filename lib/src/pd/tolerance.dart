@@ -1276,6 +1276,7 @@ List<EffectSeries> applyToleranceToEffectSeries(
             therapeuticLow: s.therapeuticLow,
             therapeuticHigh: s.therapeuticHigh,
             cautionLevel: s.cautionLevel,
+            pkGroupId: s.pkGroupId,
           );
         }
         final rList = List<double>.generate(
@@ -1324,6 +1325,7 @@ List<EffectSeries> applyToleranceToEffectSeries(
           therapeuticLow: s.therapeuticLow,
           therapeuticHigh: s.therapeuticHigh,
           cautionLevel: s.cautionLevel,
+          pkGroupId: s.pkGroupId,
         );
       }(),
   ];

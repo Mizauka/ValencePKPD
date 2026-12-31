@@ -151,6 +151,7 @@ class EffectSeries {
     this.therapeuticLow,
     this.therapeuticHigh,
     this.cautionLevel,
+    this.pkGroupId,
   });
 
   final String drugId;
@@ -220,6 +221,11 @@ class EffectSeries {
 
   /// High-sedation / overdose caution threshold (e.g. `0.85` for `GABA / BZD`).
   final double? cautionLevel;
+
+  /// Canonical PK moiety `groupId` when [isPkCoupled] is true, used by
+  /// [buildTargetEffectChartSeries] to deduplicate salts/esters sharing the
+  /// same combined plasma curve.
+  final String? pkGroupId;
 
   /// Convenience alias: true when operating in target-occupancy mode (no acute tolerance).
   bool get isMaintenance => pdMode == PdMode.occupancy;
@@ -756,7 +762,120 @@ SimulationOutput? _matchPkForEffect(
   return null;
 }
 
+/// Advances the linear first-order equilibration ODE `dy/dt = k * (u(t) - y)`
+/// across `[t0, t0 + dt]` assuming a piecewise-linear input ramp from [u0] to
+/// [u1], using the exact convex-combination exponential ramp solution:
+///
+///   `y(t1) = y0 * alpha + u0 * (beta - alpha) + u1 * (1 - beta)`
+///
+/// where `alpha = exp(-k*dt)` and `beta = (1 - exp(-k*dt)) / (k*dt)`.
+double stepFirstOrderLinearRamp(
+  double y0,
+  double u0,
+  double u1,
+  double k,
+  double dt,
+) {
+  if (dt <= 0 || k <= 0) return y0;
+  final x = k * dt;
+  if (!x.isFinite) return u1;
+  if (x < 1e-4) {
+    final alpha = 1.0 - x + 0.5 * x * x - (x * x * x) / 6.0;
+    final beta = 1.0 - 0.5 * x + (x * x) / 6.0 - (x * x * x) / 24.0;
+    return y0 * alpha + u0 * (beta - alpha) + u1 * (1.0 - beta);
+  }
+  final alpha = math.exp(-x);
+  final beta = (1.0 - alpha) / x;
+  return y0 * alpha + u0 * (beta - alpha) + u1 * (1.0 - beta);
+}
+
+/// Resolves the intrinsic blood-brain barrier (BBB) effect-compartment
+/// equilibration rate constant `k_e0` (h^-1) from molecular properties of
+/// [drug] rather than the route of the first chronological dose event.
+double resolveMolecularKe0(DrugRecord drug) {
+  final explicitKe0 = drug.parameters['ke0'];
+  if (explicitKe0 != null && explicitKe0.isFinite && explicitKe0 > 0) {
+    return explicitKe0;
+  }
+  final explicitTHalf = drug.parameters['t_half_ke0'];
+  if (explicitTHalf != null && explicitTHalf.isFinite && explicitTHalf > 0) {
+    return math.ln2 / explicitTHalf;
+  }
+
+  final phases = drug.durationPhases;
+  if (phases != null && phases.isNotEmpty) {
+    double? minRapidOnset;
+    double? minMucosalOnset;
+    double? minOtherOnset;
+
+    for (final entry in phases.entries) {
+      final onset = entry.value.onsetH;
+      if (onset == null || !onset.isFinite || onset <= 0) continue;
+      final r = entry.key.trim().toLowerCase();
+      if (r == 'iv' ||
+          r == 'intravenous' ||
+          r == 'inhaled' ||
+          r == 'smoked' ||
+          r == 'vaped' ||
+          r == 'insufflated' ||
+          r == 'snorted' ||
+          r == 'im' ||
+          r == 'sc' ||
+          r == 'injection') {
+        minRapidOnset = minRapidOnset == null
+            ? onset
+            : math.min(minRapidOnset, onset);
+      } else if (r == 'sublingual' || r == 'buccal' || r == 'rectal') {
+        minMucosalOnset = minMucosalOnset == null
+            ? onset
+            : math.min(minMucosalOnset, onset);
+      } else {
+        minOtherOnset = minOtherOnset == null
+            ? onset
+            : math.min(minOtherOnset, onset);
+      }
+    }
+
+    if (minRapidOnset != null) {
+      final tHalf = (minRapidOnset * 0.50).clamp(0.03, 0.35);
+      return math.ln2 / tHalf;
+    }
+    if (minMucosalOnset != null) {
+      final tHalf = (minMucosalOnset * 0.35).clamp(0.05, 0.35);
+      return math.ln2 / tHalf;
+    }
+    if (minOtherOnset != null) {
+      final tHalf = (minOtherOnset * 0.25).clamp(0.08, 0.35);
+      return math.ln2 / tHalf;
+    }
+  }
+
+  final ddi = (drug.ddiClass ?? '').trim().toLowerCase();
+  final cat = (drug.category ?? '').trim().toLowerCase();
+  if (ddi == 'benzodiazepine' ||
+      ddi == 'alcohol' ||
+      ddi == 'alcohol_ghb' ||
+      ddi == 'opioid' ||
+      ddi == 'dissociative' ||
+      ddi == 'dxm' ||
+      ddi == 'cannabinoid' ||
+      cat == 'benzodiazepine' ||
+      cat == 'opioid' ||
+      cat == 'dissociative' ||
+      cat == 'depressant') {
+    return math.ln2 / 0.12;
+  }
+  if (ddi == 'stimulant' ||
+      ddi == 'psychedelic' ||
+      cat == 'stimulant' ||
+      cat == 'psychedelic') {
+    return math.ln2 / 0.15;
+  }
+  return math.ln2 / 0.18;
+}
+
 ({List<double> timeH, List<double> ceVals}) _computeEffectSiteProfile({
+  required DrugRecord drug,
   required SimulationOutput pk,
   required List<EffectDoseEvent> events,
 }) {
@@ -778,11 +897,9 @@ SimulationOutput? _matchPkForEffect(
   }
 
   // Sheiner effect-compartment equilibration: dC_e/dt = k_e0 * (C(t) - C_e(t))
-  final onsetH = events.isNotEmpty
-      ? events.first.course.firstEffectsH.clamp(0.05, 0.75)
-      : 0.35;
-  final tHalfE0 = (onsetH * 0.45).clamp(0.04, 0.35);
-  final ke0 = math.ln2 / tHalfE0;
+  // integrated via exact piecewise-linear exponential ramp using intrinsic
+  // molecular k_e0 (independent of events.first route).
+  final ke0 = resolveMolecularKe0(drug);
 
   final ceVals = List<double>.filled(grid.length, 0.0);
   var ce = EffectSeries._interp(pk.timeH, pk.concentrations, grid.first);
@@ -793,8 +910,7 @@ SimulationOutput? _matchPkForEffect(
     final dt = grid[i] - grid[i - 1];
     final curC = EffectSeries._interp(pk.timeH, pk.concentrations, grid[i]);
     if (dt > 0) {
-      final cMid = 0.5 * (prevC + curC);
-      ce = cMid + (ce - cMid) * math.exp(-ke0 * dt);
+      ce = stepFirstOrderLinearRamp(ce, prevC, curC, ke0, dt);
       if (ce < 0) ce = 0.0;
     }
     ceVals[i] = ce;
@@ -821,8 +937,13 @@ List<double> _integrateClinicalOnset(List<double> timeH, List<double> occ) {
     final dt = timeH[i] - timeH[i - 1];
     final curTarget = occ[i];
     if (dt > 0) {
-      final tMid = 0.5 * (prevTarget + curTarget);
-      e = (tMid + (e - tMid) * math.exp(-kAdapt * dt)).clamp(0.0, 1.0);
+      e = stepFirstOrderLinearRamp(
+        e,
+        prevTarget,
+        curTarget,
+        kAdapt,
+        dt,
+      ).clamp(0.0, 1.0);
     }
     out[i] = e;
     prevTarget = curTarget;
@@ -1020,6 +1141,9 @@ List<EffectSeries> simulateEffectSeries(
         : null;
     final matchedPk = _matchPkForEffect(drug, pkResults);
     if (matchedPk != null) {
+      final canonicalPkGroup = matchedPk.groupId.isNotEmpty
+          ? matchedPk.groupId
+          : (drug.groupId.isNotEmpty ? drug.groupId : matchedPk.drugName);
       if (pdMode == PdMode.occupancy) {
         final profile = _computeOccupancyProfile(
           drug: drug,
@@ -1050,6 +1174,7 @@ List<EffectSeries> simulateEffectSeries(
             targetGroup: targetGroup,
             therapeuticLow: profile.windowLow,
             therapeuticHigh: profile.windowHigh,
+            pkGroupId: canonicalPkGroup,
           ),
         );
         continue;
@@ -1062,6 +1187,7 @@ List<EffectSeries> simulateEffectSeries(
       );
       if (ec50 > 1e-9) {
         final profile = _computeEffectSiteProfile(
+          drug: drug,
           pk: matchedPk,
           events: events,
         );
@@ -1097,6 +1223,7 @@ List<EffectSeries> simulateEffectSeries(
             pdMode: PdMode.acuteTolerance,
             targetGroup: targetGroup,
             cautionLevel: caution,
+            pkGroupId: canonicalPkGroup,
           ),
         );
         continue;
@@ -1230,6 +1357,18 @@ List<EffectSeries> buildTargetEffectChartSeries(
       continue;
     }
 
+    // Deduplicate formulations/salts/esters that share the exact same combined
+    // PK curve (`pkGroupId`) so their common plasma concentration is never
+    // summed twice in competitive target drive aggregation.
+    final moietyBuckets = <String, List<EffectSeries>>{};
+    for (final m in members) {
+      final pkKey = m.pkGroupId?.trim().toLowerCase() ?? '';
+      final key = (m.isPkCoupled && pkKey.isNotEmpty)
+          ? 'pk:$pkKey'
+          : 'drug:${m.drugId}';
+      moietyBuckets.putIfAbsent(key, () => []).add(m);
+    }
+
     final grid = _buildUnifiedTargetGrid(members);
     if (grid.isEmpty) {
       out.addAll(members);
@@ -1262,11 +1401,19 @@ List<EffectSeries> buildTargetEffectChartSeries(
         final t = grid[i];
         var sumU = 0.0;
         var sumSec = 0.0;
-        for (final m in members) {
-          sumU += m.interpolateNormalizedDrive(t);
-          if (hasSecondary) {
-            sumSec += m.interpolateSecondaryDrive(t);
+        for (final bucket in moietyBuckets.values) {
+          var moietyU = 0.0;
+          var moietySec = 0.0;
+          for (final m in bucket) {
+            final u = m.interpolateNormalizedDrive(t);
+            if (u > moietyU) moietyU = u;
+            if (hasSecondary) {
+              final s = m.interpolateSecondaryDrive(t);
+              if (s > moietySec) moietySec = s;
+            }
           }
+          sumU += moietyU;
+          sumSec += moietySec;
         }
         drivePri[i] = sumU;
         occPri[i] = sumU > 1e-9 ? (sumU / (1.0 + sumU)).clamp(0.0, 1.0) : 0.0;
@@ -1334,10 +1481,15 @@ List<EffectSeries> buildTargetEffectChartSeries(
         final t = grid[i];
         var sumU = 0.0;
         var minR = 1.0;
-        for (final m in members) {
-          sumU += m.interpolateNormalizedDrive(t);
-          final mr = m.interpolateReceptorR(t);
-          if (mr < minR) minR = mr;
+        for (final bucket in moietyBuckets.values) {
+          var moietyU = 0.0;
+          for (final m in bucket) {
+            final u = m.interpolateNormalizedDrive(t);
+            if (u > moietyU) moietyU = u;
+            final mr = m.interpolateReceptorR(t);
+            if (mr < minR) minR = mr;
+          }
+          sumU += moietyU;
         }
         final r = sharedTol != null
             ? sharedTol.interpolateReceptorR(t).clamp(0.05, 1.0)
