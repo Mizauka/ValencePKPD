@@ -1445,6 +1445,9 @@ List<EffectSeries> applyToleranceToEffectSeries(
             therapeuticLow: s.therapeuticLow,
             therapeuticHigh: s.therapeuticHigh,
             cautionLevel: s.cautionLevel,
+            pkGroupId: s.pkGroupId,
+            isPartialAgonist: s.isPartialAgonist,
+            isLinearPlasmaWindow: s.isLinearPlasmaWindow,
           );
         }
         final rList = List<double>.generate(
@@ -1493,6 +1496,9 @@ List<EffectSeries> applyToleranceToEffectSeries(
           therapeuticLow: s.therapeuticLow,
           therapeuticHigh: s.therapeuticHigh,
           cautionLevel: s.cautionLevel,
+          pkGroupId: s.pkGroupId,
+          isPartialAgonist: s.isPartialAgonist,
+          isLinearPlasmaWindow: s.isLinearPlasmaWindow,
         );
       }(),
   ];
