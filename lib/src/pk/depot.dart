@@ -143,11 +143,15 @@ double sublingualDualAmount(
   final theta = resolveSublingualTheta(extras, parameters);
   final k1Fast = parameters['sl_ka'] ?? _sublingualKAbs;
   final k2Mucosal = parameters['hydrolysis_k2'] ?? 0.0;
-  final kClearBase = parameters['k_clear'] ?? 0.41;
-  final kElimSL = parameters['sl_k_elim'] ?? 1.2;
-  final k3Fast = k2Mucosal == 0
-      ? k3 * (kElimSL / math.max(1e-6, kClearBase))
-      : k3;
+  // Systemic elimination (CL / Vd) is a property of the molecule, not of the
+  // absorption route: both branches share the same k3 so AUC per absorbed mg
+  // (= 1 / k3) is conserved. The mucosal branch differs only in absorption
+  // rate (sl_ka) and absorbed fraction (theta, bypassing first-pass loss).
+  // A legacy `sl_k_elim` parameter, if present in dataset route_params, is
+  // ignored. (A faster apparent post-peak decline after sublingual dosing
+  // reflects distribution/absorption shape, not a route-specific clearance;
+  // modelling it would require a distribution compartment, not a larger ke.)
+  final k3Fast = k3;
 
   final k1Slow = parameters['oral_ka'] ?? 0.32;
   final k2Slow = parameters['oral_k2'] ?? 0.0;

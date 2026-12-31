@@ -471,7 +471,6 @@ class ActiveMetaboliteSpec {
     required this.halfLife,
     required this.volumeOfDistribution,
     this.molecularWeight,
-    this.kForm,
     this.potencyRatio = 1.0,
     this.ddiClass,
   });
@@ -490,9 +489,6 @@ class ActiveMetaboliteSpec {
 
   /// Optional metabolite molecular weight in g/mol (`> 0`).
   final double? molecularWeight;
-
-  /// Optional formation rate constant (h^-1, `> 0`); defaults to parent `k_e`.
-  final double? kForm;
 
   /// Relative pharmacodynamic potency weight versus parent (`> 0`, default `1.0`).
   final double potencyRatio;
@@ -566,8 +562,10 @@ class ActiveMetaboliteSpec {
     final mw = parsePositiveNum('molecular_weight');
     if (mw != null && mw.isNaN) return null;
 
-    final kForm = parsePositiveNum('k_form');
-    if (kForm != null && kForm.isNaN) return null;
+    // A legacy `k_form` field in dataset JSON is ignored (not validated,
+    // not round-tripped): metabolite formation is governed by the parent's
+    // total elimination pole, so a separate formation rate would break
+    // mass balance. Dataset owners should drop the field.
 
     final potency = parsePositiveNum('potency_ratio');
     if (potency != null && potency.isNaN) return null;
@@ -607,7 +605,6 @@ class ActiveMetaboliteSpec {
       halfLife: halfLife,
       volumeOfDistribution: vd,
       molecularWeight: mw,
-      kForm: kForm,
       potencyRatio: potency ?? 1.0,
       ddiClass: ddiClass,
     );
@@ -620,7 +617,6 @@ class ActiveMetaboliteSpec {
     'half_life': halfLife,
     'volume_of_distribution': volumeOfDistribution,
     'molecular_weight': ?molecularWeight,
-    'k_form': ?kForm,
     if (potencyRatio != 1.0) 'potency_ratio': potencyRatio,
     if (ddiClass != null && ddiClass!.isNotEmpty) 'ddi_class': ddiClass,
   };
@@ -1080,6 +1076,7 @@ class SimulationOutput {
     required this.molecularWeight,
     this.metaboliteConcentrations,
     this.activeMetaboliteName,
+    this.betaTargetUnreachable = false,
   });
 
   final List<double> timeH;
@@ -1089,6 +1086,13 @@ class SimulationOutput {
   final String groupId;
   final String displayUnit;
   final double molecularWeight;
+
+  /// Diagnostic: true when any contributing two-compartment dose kernel had
+  /// `k21 <= betaTarget` and degraded to one compartment at the requested
+  /// terminal half-life (see `TwoCompartmentParams.betaTargetUnreachable`).
+  /// Consumers should surface this as a model/data-quality warning rather
+  /// than treating the curve as a true two-compartment profile.
+  final bool betaTargetUnreachable;
 
   /// Optional potency-weighted active metabolite concentration trajectory
   /// aligned with [timeH] (already included in total active-moiety

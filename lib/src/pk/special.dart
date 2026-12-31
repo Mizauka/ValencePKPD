@@ -77,19 +77,19 @@ double biExponentialAmount(
 /// Exact mass-balance ODE:
 ///   dA_g/dt = -ka * A_g
 ///   dA_p/dt = ka * A_g - k_ep * A_p
-///   dA_m/dt = f_m * k_ep * A_p - k_em * A_m   (or k_form * A_p when kForm != k_ep)
+///   dA_m/dt = f_m * k_ep * A_p - k_em * A_m
 ///
-/// The second compartment pole is strictly the parent's total elimination rate
-/// [parentKe] (falling back to [kForm] only when omitted for legacy callers).
+/// The second compartment pole is strictly the parent's total elimination
+/// rate [parentKe]; there is no separate formation-rate parameter, since
+/// formation is a fraction `f_m` of parent elimination.
 double activeMetaboliteAmount({
   required double tau,
   required double doseMg,
   required double parentF,
   required double ka,
-  required double kForm,
+  required double parentKe,
   required double kElimMet,
   required double formationFrac,
-  double? parentKe,
   double molarMassRatio = 1.0,
   bool isIvBolus = false,
 }) {
@@ -97,14 +97,12 @@ double activeMetaboliteAmount({
       doseMg <= 0 ||
       parentF <= 0 ||
       formationFrac <= 0 ||
-      kForm <= 0 ||
+      !parentKe.isFinite ||
+      parentKe <= 0 ||
       kElimMet <= 0) {
     return 0.0;
   }
-  final effectiveParentKe =
-      (parentKe != null && parentKe.isFinite && parentKe > 0)
-          ? parentKe
-          : kForm;
+  final effectiveParentKe = parentKe;
   final fMet = parentF * formationFrac * molarMassRatio;
   if (fMet <= 0 || !fMet.isFinite) return 0.0;
   if (isIvBolus || ka <= 0) {
