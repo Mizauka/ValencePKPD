@@ -207,7 +207,10 @@ DdiInteraction? lookupClassInteraction(
   DdiConfig config = DdiConfig.empty,
 }) => config.lookupInteraction(a, b);
 
-double _estimatePkHalfLifeH(DrugRecord drug, String route) {
+double? _tryEstimatePkHalfLifeH(DrugRecord drug, String route) {
+  if (drug.trackedOnly || drug.modelType == ModelType.trackedOnly) {
+    return null;
+  }
   final rLow = (route.isEmpty ? 'oral' : route).toLowerCase();
   final rp = drug.routeParams?[rLow];
   final merged = rp != null ? {...drug.parameters, ...rp} : drug.parameters;
@@ -221,21 +224,100 @@ double _estimatePkHalfLifeH(DrugRecord drug, String route) {
   if (k1 != null && k1.isFinite && k1 > 0) {
     return math.ln2 / k1;
   }
-  return 12.0;
+  return null;
+}
+
+double _estimatePkHalfLifeH(DrugRecord drug, String route) =>
+    _tryEstimatePkHalfLifeH(drug, route) ?? 12.0;
+
+double _estimateWidmarkClearanceSpanH(
+  DrugRecord drug,
+  DoseRecord dose,
+  double weightKg,
+) {
+  final safeWeight = math.max(1.0, weightKg > 0 ? weightKg : 60.0);
+  final rawR = drug.parameters['widmark_r'];
+  final widmarkR = (rawR != null && rawR > 0) ? rawR : 0.615;
+  final rawVmax = drug.parameters['widmark_vmax_mg_dl_h'];
+  final vmax = (rawVmax != null && rawVmax > 0) ? rawVmax : 15.0;
+  final rawBio = drug.parameters['bioavailability'];
+  final f = (rawBio != null && rawBio > 0) ? rawBio : 1.0;
+  final vdDl = widmarkR * safeWeight * 10.0;
+  final peakMgDl = vdDl > 0 ? (dose.doseAmount * f) / vdDl : 0.0;
+  if (peakMgDl <= 0) return 6.0;
+  return (peakMgDl / vmax + 2.5).clamp(4.0, 48.0);
+}
+
+double? _scanSimulatedPkEndH(
+  DrugRecord drug,
+  DoseRecord dose,
+  List<SimulationOutput>? pkResults,
+) {
+  if (pkResults == null || pkResults.isEmpty) return null;
+  final gid = drug.groupId.isNotEmpty ? drug.groupId : drug.drugId;
+  SimulationOutput? matched;
+  for (final r in pkResults) {
+    if (r.timeH.isEmpty || r.concentrations.isEmpty) continue;
+    if (r.groupId == gid ||
+        r.drugName.toLowerCase() == drug.name.toLowerCase()) {
+      matched = r;
+      break;
+    }
+  }
+  if (matched == null) return null;
+  final xs = matched.timeH;
+  final ys = matched.concentrations;
+  final n = math.min(xs.length, ys.length);
+  var peak = 0.0;
+  for (var i = 0; i < n; i++) {
+    if (ys[i] > peak) peak = ys[i];
+  }
+  if (peak <= 1e-9) return null;
+  final threshold = peak * 0.03125; // ~5 half-lives
+  var startIdx = 0;
+  while (startIdx < n && xs[startIdx] < dose.timestamp) {
+    startIdx++;
+  }
+  if (startIdx >= n) return null;
+  var sawAbove = false;
+  var lastAboveH = dose.timestamp;
+  for (var i = startIdx; i < n; i++) {
+    if (ys[i] >= threshold) {
+      sawAbove = true;
+      lastAboveH = xs[i];
+    } else if (sawAbove) {
+      break;
+    }
+  }
+  return sawAbove ? lastAboveH : null;
 }
 
 /// Computes the timestamp (epoch hours) until which [dose] remains in active
-/// effect or clinically meaningful presence for DDI evaluation.
+/// effect, clinically relevant PK clearance, or explicit pharmacological
+/// washout (`ddi_washout_h`, §30.10) for DDI evaluation.
+///
+/// Takes `max(effectOverH, pkClearanceEndH, doseTimeH + ddi_washout_h)` so
+/// long half-life agents (e.g. clonazepam, diazepam, fluoxetine) and
+/// irreversible MAOIs are never truncated prematurely by short subjective
+/// duration curves.
 double resolveDoseActiveEndH(
   DrugRecord drug,
   DoseRecord dose, {
   List<DoseRecord>? allDoses,
+  List<SimulationOutput>? pkResults,
+  double weightKg = 60.0,
 }) {
   final rLow = dose.route.toLowerCase();
   if (rLow == 'patchremove') return dose.timestamp;
 
   final rp = drug.routeParams?[rLow];
-  final hl = _estimatePkHalfLifeH(drug, dose.route);
+  final hl = _tryEstimatePkHalfLifeH(drug, dose.route);
+  final washoutEndH =
+      (drug.ddiWashoutH != null &&
+          drug.ddiWashoutH!.isFinite &&
+          drug.ddiWashoutH! > 0)
+      ? dose.timestamp + drug.ddiWashoutH!
+      : null;
 
   if (rLow == 'patchapply') {
     var wearH =
@@ -252,22 +334,50 @@ double resolveDoseActiveEndH(
         }
       }
     }
-    final tail = (hl * 3.0).clamp(4.0, 72.0);
-    return dose.timestamp + math.max(0.5, wearH) + tail;
+    final tail = ((hl ?? 12.0) * 3.0).clamp(4.0, 72.0);
+    var endH = dose.timestamp + math.max(0.5, wearH) + tail;
+    if (washoutEndH != null && washoutEndH > endH) endH = washoutEndH;
+    final simEndH = _scanSimulatedPkEndH(drug, dose, pkResults);
+    if (simEndH != null && simEndH > endH) endH = simEndH;
+    return endH;
   }
 
-  if (drug.durationPhases != null && drug.durationPhases!.isNotEmpty) {
+  double? effectEndH;
+  if ((drug.durationPhases != null && drug.durationPhases!.isNotEmpty) ||
+      isEffectJournalDrug(drug)) {
     final course = resolveEffectCourse(drug, dose);
-    return dose.timestamp + course.overH;
+    effectEndH = dose.timestamp + course.overH;
   }
 
-  if (isEffectJournalDrug(drug)) {
-    final course = resolveEffectCourse(drug, dose);
-    return dose.timestamp + course.overH;
+  double? pkClearanceEndH;
+  if (drug.modelType == ModelType.widmarkBac) {
+    pkClearanceEndH =
+        dose.timestamp + _estimateWidmarkClearanceSpanH(drug, dose, weightKg);
+  } else if (hl != null) {
+    pkClearanceEndH = dose.timestamp + (hl * 5.0).clamp(6.0, 336.0);
   }
 
-  final span = (hl * 5.0).clamp(6.0, 336.0);
-  return dose.timestamp + span;
+  final simEndH = _scanSimulatedPkEndH(drug, dose, pkResults);
+
+  double endH = dose.timestamp;
+  var hasBound = false;
+  void consider(double? candidate) {
+    if (candidate == null || !candidate.isFinite) return;
+    if (!hasBound || candidate > endH) {
+      endH = candidate;
+      hasBound = true;
+    }
+  }
+
+  consider(effectEndH);
+  consider(pkClearanceEndH);
+  consider(washoutEndH);
+  consider(simEndH);
+
+  if (!hasBound) {
+    return dose.timestamp + 60.0;
+  }
+  return endH;
 }
 
 bool isDoseActiveAt(
@@ -275,9 +385,17 @@ bool isDoseActiveAt(
   DoseRecord dose,
   double refTimeH, {
   List<DoseRecord>? allDoses,
+  List<SimulationOutput>? pkResults,
+  double weightKg = 60.0,
 }) {
   if (refTimeH < dose.timestamp) return false;
-  final endH = resolveDoseActiveEndH(drug, dose, allDoses: allDoses);
+  final endH = resolveDoseActiveEndH(
+    drug,
+    dose,
+    allDoses: allDoses,
+    pkResults: pkResults,
+    weightKg: weightKg,
+  );
   return refTimeH <= endH;
 }
 
@@ -771,6 +889,7 @@ List<ActiveDdiWarning> evaluateActiveInteractions(
   DdiConfig config = DdiConfig.empty,
   double? nowH,
   double weightKg = 60.0,
+  List<SimulationOutput>? pkResults,
 }) {
   final refNowH = nowH ?? (DateTime.now().millisecondsSinceEpoch / 3600000.0);
   final activeDosesByDrug = <String, List<DoseRecord>>{};
@@ -784,7 +903,13 @@ List<ActiveDdiWarning> evaluateActiveInteractions(
     final ddiClass = classifyDrugDdiGroup(drug);
     if (ddiClass == null) continue;
     if (refNowH < d.timestamp) continue;
-    final endH = resolveDoseActiveEndH(drug, d, allDoses: doses);
+    final endH = resolveDoseActiveEndH(
+      drug,
+      d,
+      allDoses: doses,
+      pkResults: pkResults,
+      weightKg: weightKg,
+    );
     if (refNowH > endH) continue;
 
     drugById[d.drugId] = drug;
