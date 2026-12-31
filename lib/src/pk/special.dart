@@ -102,14 +102,20 @@ List<double> simulateWidmarkAlcohol(
   List<double> timeH,
   List<DoseRecord> doses,
   double weightKg,
-  Map<String, double> parameters,
-) {
+  Map<String, double> parameters, {
+  double? widmarkROverride,
+}) {
   final n = timeH.length;
   if (n == 0) return const [];
 
   final safeWeight = math.max(1.0, weightKg > 0 ? weightKg : 60.0);
   final rawR = parameters['widmark_r'];
-  final widmarkR = (rawR != null && rawR > 0) ? rawR : 0.615;
+  final widmarkR =
+      (widmarkROverride != null &&
+          widmarkROverride.isFinite &&
+          widmarkROverride > 0)
+      ? widmarkROverride
+      : ((rawR != null && rawR > 0) ? rawR : 0.615);
   final vdDl = widmarkR * safeWeight * 10.0;
   final rawKa = parameters['ka'];
   final ka = (rawKa != null && rawKa > 0) ? rawKa : 2.5;

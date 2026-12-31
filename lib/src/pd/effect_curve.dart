@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import '../physiology.dart';
 import '../pk/one_comp.dart';
 import '../types.dart';
 import '../units.dart';
@@ -1148,7 +1149,9 @@ List<EffectSeries> simulateEffectSeries(
   DrugRecord? Function(String drugId) resolveDrug, {
   List<SimulationOutput>? pkResults,
   double weightKg = 60.0,
+  UserPhysiology? physiology,
 }) {
+  final effectiveWeightKg = physiology?.safeWeightKg ?? weightKg;
   final buckets = <String, ({DrugRecord drug, List<DoseRecord> doses})>{};
 
   for (final dose in doses) {
@@ -1232,7 +1235,7 @@ List<EffectSeries> simulateEffectSeries(
         final profile = _computeOccupancyProfile(
           drug: drug,
           pk: matchedPk,
-          weightKg: weightKg,
+          weightKg: effectiveWeightKg,
           targetGroup: targetGroup,
         );
         series.add(
@@ -1270,7 +1273,7 @@ List<EffectSeries> simulateEffectSeries(
       final ec50 = estimateSubstanceEc50(
         drug: drug,
         pk: matchedPk,
-        weightKg: weightKg,
+        weightKg: effectiveWeightKg,
       );
       if (ec50 > 1e-9) {
         final profile = _computeEffectSiteProfile(

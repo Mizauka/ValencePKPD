@@ -1,3 +1,6 @@
+import 'calibration.dart';
+import 'hrt_shbg.dart';
+import 'physiology.dart';
 import 'pk_simulation.dart';
 import 'types.dart';
 import 'user_data.dart';
@@ -30,21 +33,29 @@ DrugRecord normalizeDrugRecord(
 }) => DrugRecord.fromRawJson(raw, strict: strict);
 
 /// Stateful session facade around the pure [simulatePk],
-/// [computeCalibrationBand], and [ValenceUserData] primitives.
+/// [computeCalibrationBand], [predictE2HrtShbg], and [ValenceUserData]
+/// primitives.
 class ValenceEngine {
   final Map<String, DrugRecord> _drugs = {};
   final List<DoseRecord> _doses = [];
-  double _weightKg = 60.0;
+  UserPhysiology _physiology = const UserPhysiology();
   CalibrationModelType _calibModel = CalibrationModelType.ratio;
   final List<LabResult> _labResults = [];
 
   void setWeight(double kg) {
     if (kg.isFinite && kg > 0) {
-      _weightKg = kg;
+      _physiology = _physiology.copyWith(weightKg: kg);
     }
   }
 
-  double getWeight() => _weightKg;
+  double getWeight() => _physiology.safeWeightKg;
+
+  void setPhysiology(UserPhysiology physiology) {
+    final w = physiology.safeWeightKg;
+    _physiology = physiology.copyWith(weightKg: w);
+  }
+
+  UserPhysiology getPhysiology() => _physiology;
 
   DrugRecord registerDrug(Map<String, dynamic> raw, {bool strict = true}) {
     final rec = normalizeDrugRecord(raw, strict: strict);
@@ -158,13 +169,14 @@ class ValenceEngine {
       [..._labResults]..sort((a, b) => b.timeH.compareTo(a.timeH));
 
   ValenceUserData exportUserData() => ValenceUserData(
-    weightKg: _weightKg,
+    weightKg: _physiology.safeWeightKg,
+    physiology: _physiology,
     calibrationModel: _calibModel,
     labResults: List.unmodifiable(_labResults),
   );
 
   void applyUserData(ValenceUserData data) {
-    setWeight(data.weightKg);
+    setPhysiology(data.physiology.copyWith(weightKg: data.weightKg));
     _calibModel = data.calibrationModel;
     _labResults
       ..clear()
@@ -176,7 +188,8 @@ class ValenceEngine {
   void loadUserData(String jsonStr) {
     final parsed = ValenceUserData.tryDecodeJsonString(
       jsonStr,
-      fallbackWeightKg: _weightKg,
+      fallbackWeightKg: _physiology.safeWeightKg,
+      fallbackPhysiology: _physiology,
       fallbackModel: _calibModel,
     );
     if (parsed != null) {
@@ -190,7 +203,8 @@ class ValenceEngine {
   }) => simulatePk(
     doses: _doses,
     drugsById: _drugs,
-    weightKg: _weightKg,
+    weightKg: _physiology.safeWeightKg,
+    physiology: _physiology,
     excludeEffectDrugs: excludeEffectDrugs,
     onlyGroupIds: onlyGroupIds,
   );
@@ -201,4 +215,47 @@ class ValenceEngine {
         sim: sim,
         labResults: _labResults,
       );
+
+  /// Convenience facade computing dynamic SHBG and Vermeulen Free/Bioavailable
+  /// E2 predictions for active E2 HRT regimens.
+  E2ShbgPrediction? predictE2Shbg({
+    List<SimulationOutput>? pkResults,
+    Map<String, CalibrationBand>? calibrationBands,
+    double? nowH,
+  }) {
+    final sims = pkResults ?? runSimulation();
+    SimulationOutput? e2Sim;
+    SimulationOutput? tSim;
+    for (final s in sims) {
+      final g = s.groupId.trim().toUpperCase();
+      if (g == 'E2') e2Sim = s;
+      if (g == 'T') tSim = s;
+    }
+    if (e2Sim == null) return null;
+
+    var effectiveE2 = e2Sim;
+    var isCalibrated = false;
+    final band =
+        calibrationBands?[e2Sim.drugName] ??
+        calibrationBands?[e2Sim.groupId] ??
+        getCalibrationBand(e2Sim);
+    if (band != null && band.calibrated.length == e2Sim.timeH.length) {
+      effectiveE2 = applyCalibrationsToSimulationOutputs(
+        [e2Sim],
+        {e2Sim.drugName: band},
+      ).first;
+      isCalibrated = true;
+    }
+
+    return predictE2HrtShbg(
+      doses: _doses,
+      drugsById: _drugs,
+      e2Simulation: effectiveE2,
+      tSimulation: tSim,
+      physiology: _physiology,
+      labResults: _labResults,
+      nowH: nowH,
+      isE2Calibrated: isCalibrated,
+    );
+  }
 }

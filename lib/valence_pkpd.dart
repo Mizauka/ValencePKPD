@@ -1,11 +1,13 @@
 export 'src/calibration.dart';
 export 'src/engine.dart';
+export 'src/hrt_shbg.dart';
 export 'src/package_insert.dart';
 export 'src/pd/ddi.dart';
 export 'src/pd/effect_curve.dart';
 export 'src/pd/therapeutic_range.dart';
 export 'src/pd/tolerance.dart';
 export 'src/pharmacological_snapshot.dart';
+export 'src/physiology.dart';
 export 'src/pk/depot.dart';
 export 'src/pk/math.dart';
 export 'src/pk/one_comp.dart';

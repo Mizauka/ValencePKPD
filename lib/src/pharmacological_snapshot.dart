@@ -1,10 +1,31 @@
 import 'calibration.dart';
+import 'hrt_shbg.dart';
 import 'pd/ddi.dart';
 import 'pd/effect_curve.dart';
 import 'pd/therapeutic_range.dart';
 import 'pd/tolerance.dart';
+import 'physiology.dart';
 import 'types.dart';
 import 'units.dart';
+
+/// Instantaneous E2 HRT SHBG and Vermeulen Free/Bioavailable E2 snapshot point.
+class E2ShbgSnapshotPoint {
+  const E2ShbgSnapshotPoint({
+    required this.shbgNmolL,
+    required this.freeE2PgMl,
+    required this.freeE2Percent,
+    required this.bioavailableE2PgMl,
+    required this.bioavailableE2Percent,
+    required this.isLabAnchored,
+  });
+
+  final double shbgNmolL;
+  final double freeE2PgMl;
+  final double freeE2Percent;
+  final double bioavailableE2PgMl;
+  final double bioavailableE2Percent;
+  final bool isLabAnchored;
+}
 
 /// Instantaneous PK concentration state for one substance/group at a queried
 /// timestamp.
@@ -138,6 +159,7 @@ class PharmacologicalSnapshot {
     required this.activeDdiWarnings,
     required this.recentDosesWithin24h,
     this.doseLoads24h = const [],
+    this.e2Shbg,
   });
 
   final double epochH;
@@ -147,6 +169,7 @@ class PharmacologicalSnapshot {
   final List<ActiveDdiWarning> activeDdiWarnings;
   final List<DoseRecord> recentDosesWithin24h;
   final List<DrugDoseLoadPoint> doseLoads24h;
+  final E2ShbgSnapshotPoint? e2Shbg;
 
   List<DrugEffectPoint> get activeEffects =>
       effects.where((e) => e.isActive).toList(growable: false);
@@ -219,7 +242,10 @@ PharmacologicalSnapshot buildPharmacologicalSnapshotAt({
   DdiConfig ddiConfig = DdiConfig.empty,
   bool applyTolerance = true,
   double weightKg = 60.0,
+  UserPhysiology? physiology,
+  E2ShbgPrediction? e2ShbgPrediction,
 }) {
+  final effectiveWeightKg = physiology?.safeWeightKg ?? weightKg;
   final concentrations = <DrugConcentrationPoint>[
     for (final r in pkResults)
       () {
@@ -321,7 +347,8 @@ PharmacologicalSnapshot buildPharmacologicalSnapshotAt({
     resolveDrug,
     config: ddiConfig,
     nowH: epochH,
-    weightKg: weightKg,
+    weightKg: effectiveWeightKg,
+    physiology: physiology,
     pkResults: ddiPkResults,
   );
 
@@ -350,13 +377,13 @@ PharmacologicalSnapshot buildPharmacologicalSnapshotAt({
         drug,
         fromRoute: d.route,
         toRoute: baselineRoute,
-        weightKg: weightKg,
+        weightKg: effectiveWeightKg,
       );
       totalInTierUnit += mgToDoseUnit(
         d.doseAmount * routeEq,
         tiers.unit,
         densityGPerMl: density,
-        weightKg: weightKg,
+        weightKg: effectiveWeightKg,
       );
     }
     doseLoads24h.add(
@@ -375,6 +402,19 @@ PharmacologicalSnapshot buildPharmacologicalSnapshotAt({
     (a, b) => b.evaluation.dangerRatio.compareTo(a.evaluation.dangerRatio),
   );
 
+  E2ShbgSnapshotPoint? e2ShbgPoint;
+  if (e2ShbgPrediction != null) {
+    final interp = e2ShbgPrediction.interpolateAt(epochH);
+    e2ShbgPoint = E2ShbgSnapshotPoint(
+      shbgNmolL: interp.shbgNmolL,
+      freeE2PgMl: interp.freeE2PgMl,
+      freeE2Percent: interp.freeE2Percent,
+      bioavailableE2PgMl: interp.bioavailableE2PgMl,
+      bioavailableE2Percent: interp.bioavailableE2Percent,
+      isLabAnchored: e2ShbgPrediction.isLabAnchored,
+    );
+  }
+
   return PharmacologicalSnapshot(
     epochH: epochH,
     concentrations: List.unmodifiable(concentrations),
@@ -383,5 +423,6 @@ PharmacologicalSnapshot buildPharmacologicalSnapshotAt({
     activeDdiWarnings: List.unmodifiable(ddiWarnings),
     recentDosesWithin24h: List.unmodifiable(recent24h),
     doseLoads24h: List.unmodifiable(doseLoads24h),
+    e2Shbg: e2ShbgPoint,
   );
 }

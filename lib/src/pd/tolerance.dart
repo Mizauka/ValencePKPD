@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import '../physiology.dart';
 import '../types.dart';
 import '../units.dart';
 import 'ddi.dart';
@@ -962,10 +963,12 @@ List<SubstanceToleranceState> computeToleranceStates({
   List<SimulationOutput>? pkResults,
   List<EffectSeries>? effectSeries,
   double weightKg = 60.0,
+  UserPhysiology? physiology,
   double? upToTimeH,
   double? windowStartH,
   double? windowEndH,
 }) {
+  final effectiveWeightKg = physiology?.safeWeightKg ?? weightKg;
   final buckets =
       <
         String,
@@ -993,7 +996,11 @@ List<SubstanceToleranceState> computeToleranceStates({
     final bucket = buckets.putIfAbsent(drug.drugId, () {
       final pk = _matchPkSeries(drug, pkResults);
       final ec50 = pk != null
-          ? estimateSubstanceEc50(drug: drug, pk: pk, weightKg: weightKg)
+          ? estimateSubstanceEc50(
+              drug: drug,
+              pk: pk,
+              weightKg: effectiveWeightKg,
+            )
           : null;
       final eff = _matchEffectSeries(drug, effectSeries);
       return (

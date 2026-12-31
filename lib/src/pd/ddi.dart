@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import '../physiology.dart';
 import '../types.dart';
 import '../units.dart';
 import 'ddi_types.dart';
@@ -1017,8 +1018,10 @@ List<ActiveDdiWarning> evaluateActiveInteractions(
   DdiConfig config = DdiConfig.empty,
   double? nowH,
   double weightKg = 60.0,
+  UserPhysiology? physiology,
   List<SimulationOutput>? pkResults,
 }) {
+  final effectiveWeightKg = physiology?.safeWeightKg ?? weightKg;
   final refNowH = nowH ?? (DateTime.now().millisecondsSinceEpoch / 3600000.0);
   final activeDosesByDrug = <String, List<DoseRecord>>{};
   final endHByDrug = <String, double>{};
@@ -1036,7 +1039,7 @@ List<ActiveDdiWarning> evaluateActiveInteractions(
       d,
       allDoses: doses,
       pkResults: pkResults,
-      weightKg: weightKg,
+      weightKg: effectiveWeightKg,
     );
     if (refNowH > endH) continue;
 
@@ -1056,7 +1059,7 @@ List<ActiveDdiWarning> evaluateActiveInteractions(
       drug: drug,
       activeDoses: entry.value,
       evalTimeH: refNowH,
-      weightKg: weightKg,
+      weightKg: effectiveWeightKg,
     );
     contexts.add(
       _ActiveDrugDoseContext(
@@ -1113,7 +1116,9 @@ List<ActiveDdiWarning> evaluateCandidateInteractions({
   required DrugRecord? Function(String drugId) getDrug,
   DdiConfig config = DdiConfig.empty,
   double weightKg = 60.0,
+  UserPhysiology? physiology,
 }) {
+  final effectiveWeightKg = physiology?.safeWeightKg ?? weightKg;
   final candidateClass = classifyDrugDdiGroup(candidateDrug);
   if (candidateClass == null || candidateRoute.toLowerCase() == 'patchremove') {
     return const [];
@@ -1148,7 +1153,7 @@ List<ActiveDdiWarning> evaluateCandidateInteractions({
     drug: candidateDrug,
     activeDoses: candidateActiveDoses,
     evalTimeH: candidateTimeH,
-    weightKg: weightKg,
+    weightKg: effectiveWeightKg,
   );
   final candidateCtx = _ActiveDrugDoseContext(
     drug: candidateDrug,
@@ -1194,7 +1199,7 @@ List<ActiveDdiWarning> evaluateCandidateInteractions({
       drug: other,
       activeDoses: entry.value,
       evalTimeH: candidateTimeH,
-      weightKg: weightKg,
+      weightKg: effectiveWeightKg,
     );
     final otherCtx = _ActiveDrugDoseContext(
       drug: other,
