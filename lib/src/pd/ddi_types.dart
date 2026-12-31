@@ -89,7 +89,8 @@ class DdiInteraction {
 
   /// Canonical clinical mechanism key (e.g. `cns_sedation`, `serotonin_toxicity`,
   /// `seizure_threshold`, `cardiovascular_stimulant`, `lithium_toxicity`,
-  /// `metabolic_hepatic`, `psychedelic_modulation`, `other`).
+  /// `metabolic_hepatic`, `psychedelic_modulation`, `cyp_metabolic`,
+  /// `qt_prolongation`, `hypotension`, `anticholinergic`, `other`).
   final String? mechanism;
 
   /// Whether clinical severity scales quantitatively with active dose load

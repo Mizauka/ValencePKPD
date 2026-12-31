@@ -149,7 +149,7 @@ class DdiConfig {
   }
 
   DdiInteraction? lookupInteraction(String a, String b) {
-    if (a == b) return null;
+    if (a.isEmpty || b.isEmpty) return null;
     for (final item in interactions) {
       if ((item.a == a && item.b == b) || (item.a == b && item.b == a)) {
         return item;

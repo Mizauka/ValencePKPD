@@ -64,7 +64,7 @@ double mgToDoseUnit(
 }
 
 /// Returns `true` when [unit] is a molar concentration unit (`pmol/L`,
-/// `nmol/L`, `µmol/L`, `umol/L`, or `mmol/L`).
+/// `nmol/L`, `µmol/L`, `umol/L`, `mmol/L`, or `mol/L`).
 bool isMolarConcentrationUnit(String unit) {
   switch (normalizeUnitKey(unit)) {
     case 'pmol/l':
@@ -72,6 +72,7 @@ bool isMolarConcentrationUnit(String unit) {
     case 'µmol/l':
     case 'umol/l':
     case 'mmol/l':
+    case 'mol/l':
       return true;
     default:
       return false;
@@ -89,12 +90,17 @@ double? _molarScalePerMolPerL(String normalizedUnit) {
       return 1e6;
     case 'mmol/l':
       return 1e3;
+    case 'mol/l':
+      return 1.0;
     default:
       return null;
   }
 }
 
-double mgPerMlToUnitFactor(String unit, [double molecularWeight = 0]) {
+/// Returns the multiplicative factor converting `mg/mL` to [unit], or `null`
+/// when [unit] is unrecognized or requires a positive [molecularWeight] (g/mol)
+/// that was not supplied.
+double? tryMgPerMlToUnitFactor(String unit, [double molecularWeight = 0]) {
   final u = normalizeUnitKey(unit);
   switch (u) {
     case 'pg/ml':
@@ -109,8 +115,10 @@ double mgPerMlToUnitFactor(String unit, [double molecularWeight = 0]) {
       return 1e3;
     case 'mg/dl':
       return 1e2;
+    case 'mg/ml':
     case 'g/l':
       return 1.0;
+    case 'g/dl':
     case '% bac':
     case '%bac':
     case 'bac':
@@ -121,24 +129,35 @@ double mgPerMlToUnitFactor(String unit, [double molecularWeight = 0]) {
     case 'ng/l':
       return 1e9;
     case 'pmol/l':
-      return molecularWeight > 0 ? 1e12 / molecularWeight : 1e9;
     case 'nmol/l':
-      return molecularWeight > 0 ? 1e9 / molecularWeight : 1e6;
     case 'µmol/l':
     case 'umol/l':
-      return molecularWeight > 0 ? 1e6 / molecularWeight : 1e3;
     case 'mmol/l':
-      return molecularWeight > 0 ? 1e3 / molecularWeight : 1.0;
+    case 'mol/l':
+      if (!molecularWeight.isFinite || molecularWeight <= 0) return null;
+      return _molarScalePerMolPerL(u)! / molecularWeight;
     default:
-      return 1e3;
+      return null;
   }
+}
+
+double mgPerMlToUnitFactor(String unit, [double molecularWeight = 0]) {
+  final exact = tryMgPerMlToUnitFactor(unit, molecularWeight);
+  if (exact != null) return exact;
+  // Legacy fallback only when molar unit lacks MW or display unit is blank.
+  final u = normalizeUnitKey(unit);
+  final molarScale = _molarScalePerMolPerL(u);
+  if (molarScale != null) {
+    return molarScale / 1000.0;
+  }
+  return 1e3;
 }
 
 /// Attempts to convert concentration [value] from [fromUnit] to [toUnit].
 ///
-/// Returns `null` when converting between a mass unit and a molar unit without
-/// a positive finite [molecularWeight] (g/mol), rather than falling back to a
-/// substance-specific molecular weight.
+/// Returns `null` when either unit is unrecognized, or when converting between
+/// a mass unit and a molar unit without a positive finite [molecularWeight]
+/// (g/mol), preventing silent 1000x fallbacks on unknown units.
 double? tryConvertConcentration(
   double value,
   String fromUnit,
@@ -163,16 +182,20 @@ double? tryConvertConcentration(
     if (!molecularWeight.isFinite || molecularWeight <= 0) {
       return null;
     }
-    final fromFactor = mgPerMlToUnitFactor(fromKey, molecularWeight);
-    final toFactor = mgPerMlToUnitFactor(toKey, molecularWeight);
-    if (fromFactor <= 0) return value;
+    final fromFactor = tryMgPerMlToUnitFactor(fromKey, molecularWeight);
+    final toFactor = tryMgPerMlToUnitFactor(toKey, molecularWeight);
+    if (fromFactor == null || toFactor == null || fromFactor <= 0) {
+      return null;
+    }
     return (value / fromFactor) * toFactor;
   }
 
-  // Pure mass <-> mass conversion does not depend on molecular weight.
-  final fromFactor = mgPerMlToUnitFactor(fromKey);
-  final toFactor = mgPerMlToUnitFactor(toKey);
-  if (fromFactor <= 0) return value;
+  // Pure mass <-> mass conversion requires both units to be recognized.
+  final fromFactor = tryMgPerMlToUnitFactor(fromKey);
+  final toFactor = tryMgPerMlToUnitFactor(toKey);
+  if (fromFactor == null || toFactor == null || fromFactor <= 0) {
+    return null;
+  }
   return (value / fromFactor) * toFactor;
 }
 

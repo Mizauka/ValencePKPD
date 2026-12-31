@@ -103,9 +103,9 @@ double solveKaFromTmax(double ke, double tmaxH) {
 
   if (tmaxH < confluentTmax) {
     var lo = ke + 1e-12;
-    var hi = math.max(ke * 2, 50.0);
-    while (math.log(hi / ke) / (hi - ke) > tmaxH && hi < 500) {
-      hi *= 2;
+    var hi = math.max(ke * 2.0, 50.0);
+    while (math.log(hi / ke) / (hi - ke) > tmaxH && hi < 1e6) {
+      hi *= 2.0;
     }
     for (var i = 0; i < 80; i++) {
       final mid = 0.5 * (lo + hi);
@@ -119,8 +119,12 @@ double solveKaFromTmax(double ke, double tmaxH) {
     return 0.5 * (lo + hi);
   }
 
-  var lo = 1e-4;
-  var hi = ke - 1e-12;
+  var lo = math.min(1e-4, ke * 0.5);
+  final hiInit = ke - math.min(1e-12, ke * 1e-6);
+  var hi = math.max(lo * 2.0, hiInit);
+  while (lo > 1e-10 && math.log(lo / ke) / (lo - ke) < tmaxH) {
+    lo *= 0.5;
+  }
   for (var i = 0; i < 80; i++) {
     final mid = 0.5 * (lo + hi);
     final val = math.log(mid / ke) / (mid - ke);

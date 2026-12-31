@@ -10,6 +10,7 @@ class TwoCompartmentParams {
     required this.beta,
     required this.k21,
     required this.isOneCompDegenerate,
+    this.betaTargetUnreachable = false,
   });
 
   final double f;
@@ -18,6 +19,12 @@ class TwoCompartmentParams {
   final double beta;
   final double k21;
   final bool isOneCompDegenerate;
+
+  /// True when `k21 <= betaTarget`, which is physically unreachable in a
+  /// 2-compartment mammillary system (`beta < min(k10, k21)` strictly).
+  /// In that regime the builder degrades explicitly to 1-compartment at the
+  /// requested `betaTarget` so the stated terminal half-life is preserved.
+  final bool betaTargetUnreachable;
 }
 
 TwoCompartmentParams createTwoCompartment(
@@ -90,17 +97,18 @@ TwoCompartmentParams createTwoCompartment(
     );
   }
 
-  final k10 = betaTarget;
-  final s = k10 + k12 + k21;
-  final p = k10 * k21;
-  final disc = math.sqrt(math.max(0.0, s * s - 4 * p));
+  // Physically unreachable 2-comp regime (k21 <= betaTarget): a mammillary
+  // 2-compartment model strictly satisfies beta < min(k10, k21). Fall back
+  // explicitly to 1-compartment at betaTarget so the stated terminal t1/2 is
+  // honored instead of silently inflating half-life by several-fold.
   return TwoCompartmentParams(
     f: f,
     ka: ka,
-    alpha: 0.5 * (s + disc),
-    beta: 0.5 * (s - disc),
+    alpha: betaTarget,
+    beta: betaTarget,
     k21: k21,
-    isOneCompDegenerate: false,
+    isOneCompDegenerate: true,
+    betaTargetUnreachable: true,
   );
 }
 

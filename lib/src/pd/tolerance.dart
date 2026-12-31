@@ -775,18 +775,22 @@ double estimateSubstanceEc50({
       final ke = (hl != null && hl.isFinite && hl > 0)
           ? math.ln2 / hl
           : ((rawKc != null && rawKc.isFinite && rawKc > 0) ? rawKc : 0.12);
+      final rawEq = drug.parameters['equivalence_factor'];
+      final eqFactor = (rawEq != null && rawEq.isFinite && rawEq > 0)
+          ? rawEq
+          : 1.0;
       double peakFrac = 0.85;
       if (ka > 0 && ke > 0) {
         if ((ka - ke).abs() > 1e-4) {
           final tMax = math.log(ka / ke) / (ka - ke);
-          peakFrac = math.exp(-ke * tMax).clamp(0.25, 1.0);
+          peakFrac = math.exp(-ke * tMax).clamp(1e-4, 1.0);
         } else {
           peakFrac = math.exp(-1.0);
         }
       }
       final unitFactor = mgPerMlToUnitFactor(displayUnit, drug.molecularWeight);
       estDisplay = vdMl > 0
-          ? (commonMg * f * peakFrac / vdMl) * unitFactor
+          ? (commonMg * eqFactor * f * peakFrac / vdMl) * unitFactor
           : 0.0;
     }
     if (estDisplay.isFinite && estDisplay > 1e-9) {
@@ -1129,7 +1133,9 @@ List<SubstanceToleranceState> computeToleranceStates({
             : 0.0;
         final lambda = effKRec + kDownMid * sMid;
         final rInf = lambda > 1e-12 ? (effKRec / lambda) : 1.0;
-        curR = (rInf + (curR - rInf) * math.exp(-lambda * dt)).clamp(0.05, 1.0);
+        // Positivity guard floor (0.01 -> max 100x EC50 shift) avoids division
+        // blowup while preserving steep psychedelic equilibria (e.g. LSD ~0.017).
+        curR = (rInf + (curR - rInf) * math.exp(-lambda * dt)).clamp(0.01, 1.0);
       }
       rVals[i] = curR;
       final tol = (1.0 - curR).clamp(0.0, 1.0);
