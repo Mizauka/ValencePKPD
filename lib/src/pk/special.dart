@@ -7,17 +7,49 @@ double biExponentialAmount(
   double tau,
   double doseMg,
   Map<String, double> parameters,
-  double molarFactor,
-) {
+  double molarFactor, {
+  double weightKg = 60.0,
+  double alloFactor = 1.0,
+}) {
   if (tau < 0 || doseMg <= 0) return 0;
+  final safeWeight = weightKg.isFinite && weightKg > 0 ? weightKg : 60.0;
+  final safeAllo = alloFactor.isFinite && alloFactor > 0 ? alloFactor : 1.0;
+
   final f = (parameters['bioavailability'] ?? 0.88) * molarFactor;
   final ka = parameters['ka'] ?? 0.5;
-  final alpha = parameters['alpha'] ?? 0.25;
+  final baseAlpha = parameters['alpha'] ?? 0.25;
   final hl = parameters['half_life'] ?? 0;
-  final beta = parameters['beta'] ?? (hl > 0 ? math.ln2 / hl : math.ln2 / 43.9);
+  final baseBeta =
+      parameters['beta'] ?? (hl > 0 ? math.ln2 / hl : math.ln2 / 43.9);
+  final alpha = baseAlpha * safeAllo;
+  final beta = baseBeta * safeAllo;
+
   final wFast = parameters['w_fast'] ?? 5.2786;
-  final wSlow =
-      parameters['w_slow'] ?? (14.0 / (0.0035 * 60.0) - wFast / alpha) * beta;
+  final double wSlow;
+  if (parameters['w_slow'] != null) {
+    wSlow = parameters['w_slow']!;
+  } else {
+    // Derive slow-phase weight from AUC = D*F/CL -> wFast/alpha + wSlow/beta = Vd/CL.
+    final vdPerKg = (parameters['volume_of_distribution'] ?? 14.0) > 0
+        ? (parameters['volume_of_distribution'] ?? 14.0)
+        : 14.0;
+    final rawClTotal = parameters['cl_l_per_h'];
+    final rawClPerKg = parameters['cl_per_kg'];
+    final rawK10 = parameters['k10'] ?? parameters['k_clear'];
+    final double invK10Base;
+    if (rawK10 != null && rawK10 > 0) {
+      invK10Base = 1.0 / rawK10;
+    } else if (rawClTotal != null && rawClTotal > 0) {
+      invK10Base = (vdPerKg * safeWeight) / rawClTotal;
+    } else {
+      // Default 3.5 mL/min/kg = 0.21 L/h/kg (CPA reference clearance per kg).
+      final clPerKg = (rawClPerKg != null && rawClPerKg > 0)
+          ? rawClPerKg
+          : 0.21;
+      invK10Base = vdPerKg / clPerKg;
+    }
+    wSlow = ((invK10Base / safeAllo) - wFast / alpha) * beta;
+  }
 
   final fast = wFast > 0
       ? stable2StepAmount(tau, doseMg, f * wFast, ka, alpha)
@@ -27,6 +59,36 @@ double biExponentialAmount(
       : 0.0;
   final total = fast + slow;
   return total > 0 ? total : 0;
+}
+
+/// First-order parent -> active metabolite cascade amount (mg of metabolite)
+/// evaluated via [stable3StepAmount] (for extravascular absorption `ka > 0`)
+/// or [stable2StepAmount] (for IV bolus `isIvBolus == true`).
+double activeMetaboliteAmount({
+  required double tau,
+  required double doseMg,
+  required double parentF,
+  required double ka,
+  required double kForm,
+  required double kElimMet,
+  required double formationFrac,
+  double molarMassRatio = 1.0,
+  bool isIvBolus = false,
+}) {
+  if (tau < 0 ||
+      doseMg <= 0 ||
+      parentF <= 0 ||
+      formationFrac <= 0 ||
+      kForm <= 0 ||
+      kElimMet <= 0) {
+    return 0.0;
+  }
+  final fMet = parentF * formationFrac * molarMassRatio;
+  if (fMet <= 0 || !fMet.isFinite) return 0.0;
+  if (isIvBolus || ka <= 0) {
+    return stable2StepAmount(tau, doseMg, fMet, kForm, kElimMet);
+  }
+  return stable3StepAmount(tau, doseMg, fMet, ka, kForm, kElimMet);
 }
 
 double ivBolusAmount(double tau, double doseMg, double ke, [double f = 1.0]) {

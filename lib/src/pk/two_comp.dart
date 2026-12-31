@@ -20,21 +20,33 @@ class TwoCompartmentParams {
   final bool isOneCompDegenerate;
 }
 
-TwoCompartmentParams createTwoCompartment(Map<String, double> params) {
+TwoCompartmentParams createTwoCompartment(
+  Map<String, double> params, {
+  double alloFactor = 1.0,
+}) {
+  final safeAllo =
+      (alloFactor.isFinite && alloFactor > 0) ? alloFactor : 1.0;
   final halfLife = params['half_life'] ?? 0;
   final rawBio = params['bioavailability'];
   final f = (rawBio != null && rawBio > 0) ? rawBio : 1.0;
   final rawKa = params['ka'];
   final ka = (rawKa != null && rawKa > 0) ? rawKa : 0.6;
   final rawK12 = params['k12'];
-  final k12 = (rawK12 != null && rawK12 >= 0) ? rawK12 : 0.0;
+  final k12Base = (rawK12 != null && rawK12 >= 0) ? rawK12 : 0.0;
   final rawK21 = params['k21'];
-  final k21 = (rawK21 != null && rawK21 >= 0) ? rawK21 : 0.04;
+  final k21Base = (rawK21 != null && rawK21 >= 0) ? rawK21 : 0.04;
 
-  if (k12 <= 1e-12 || k21 <= 1e-12) {
-    final ke = halfLife > 0
+  // Allometric scaling (CL, Q ~ W^0.75; V1, V2 ~ W^1) scales all disposition
+  // micro-rate constants (k10, k12, k21) identically by alloFactor (~ W^-0.25),
+  // preserving the k21 > betaTarget regime across all body weights.
+  final k12 = k12Base * safeAllo;
+  final k21 = k21Base * safeAllo;
+
+  if (k12Base <= 1e-12 || k21Base <= 1e-12) {
+    final keBase = halfLife > 0
         ? math.ln2 / halfLife
         : (params['k10'] ?? params['k_clear'] ?? 0.01579);
+    final ke = keBase * safeAllo;
     return TwoCompartmentParams(
       f: f,
       ka: ka,
@@ -47,7 +59,7 @@ TwoCompartmentParams createTwoCompartment(Map<String, double> params) {
 
   final rawK10 = params['k10'];
   if (rawK10 != null && rawK10 > 0 && halfLife <= 0) {
-    final k10 = rawK10;
+    final k10 = rawK10 * safeAllo;
     final s = k10 + k12 + k21;
     final p = k10 * k21;
     final disc = math.sqrt(math.max(0.0, s * s - 4 * p));
@@ -61,7 +73,8 @@ TwoCompartmentParams createTwoCompartment(Map<String, double> params) {
     );
   }
 
-  final betaTarget = halfLife > 0 ? math.ln2 / halfLife : 0.01579;
+  final betaTarget =
+      (halfLife > 0 ? math.ln2 / halfLife : 0.01579) * safeAllo;
   if (k21 > betaTarget + 1e-9) {
     final k10 = (betaTarget * (k12 + k21 - betaTarget)) / (k21 - betaTarget);
     final s = k10 + k12 + k21;
