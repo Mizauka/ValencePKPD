@@ -513,6 +513,128 @@ double _computeContinuousTierLoad(double amountInUnit, DosageTiers tiers) {
   return 3.20 + excess.clamp(0.0, 3.0);
 }
 
+/// Resolves the systemic bioavailability `F in (0, 1]` for [drug] via [route].
+double resolveRouteBioavailability(DrugRecord drug, String route) {
+  final r = (route.isEmpty ? 'oral' : route).trim().toLowerCase();
+  final rp = drug.routeParams?[r];
+  final routeF = rp?['bioavailability'];
+  if (routeF != null && routeF.isFinite && routeF > 0) {
+    return routeF.clamp(0.01, 1.0);
+  }
+  if (r == 'intravenous' || r == 'iv' || rp?['iv_bolus'] == 1) {
+    return 1.0;
+  }
+  if (r == 'im' || r == 'sc' || r == 'injection') {
+    return drug.depotModel ? 1.0 : 0.90;
+  }
+  final baseF = drug.parameters['bioavailability'];
+  if (baseF != null && baseF.isFinite && baseF > 0) {
+    return baseF.clamp(0.01, 1.0);
+  }
+  return 1.0;
+}
+
+/// Resolves the canonical reference route to evaluate cumulative multi-route
+/// doses against [drug]'s dosage tiers.
+///
+/// - When all [doses] share one route with an explicit `routeDosageTiers`
+///   override, keeps that route directly.
+/// - When doses span multiple routes, or when the route falls back to
+///   top-level `dosageTiers`, anchors to the baseline tier route (`'oral'` when
+///   oral is a listed route for [drug], else `drug.routes.first.route`).
+String resolveTierBaselineRoute(DrugRecord drug, List<DoseRecord> doses) {
+  final distinctRoutes = <String>{
+    for (final d in doses)
+      (d.route.isEmpty ? 'oral' : d.route).trim().toLowerCase(),
+  };
+  final routeTiers = drug.routeDosageTiers;
+  bool hasExplicitRouteTier(String r) {
+    if (routeTiers == null || routeTiers.isEmpty) return false;
+    for (final k in routeTiers.keys) {
+      if (k.trim().toLowerCase() == r) return true;
+    }
+    return false;
+  }
+
+  if (distinctRoutes.length == 1) {
+    final only = distinctRoutes.first;
+    if (hasExplicitRouteTier(only)) return only;
+  }
+
+  final hasOralRoute = drug.routes.any(
+    (r) => r.route.trim().toLowerCase() == 'oral',
+  );
+  if (hasOralRoute &&
+      (drug.dosageTiers != null || hasExplicitRouteTier('oral'))) {
+    return 'oral';
+  }
+  if (distinctRoutes.length == 1) return distinctRoutes.first;
+  if (drug.routes.isNotEmpty) {
+    return drug.routes.first.route.trim().toLowerCase();
+  }
+  return doses.isNotEmpty
+      ? (doses.last.route.isEmpty ? 'oral' : doses.last.route).trim().toLowerCase()
+      : 'oral';
+}
+
+/// Computes the dimensionless dose equivalence multiplier converting a mass
+/// dose administered via [fromRoute] into an equivalent mass dose via
+/// [toRoute] for [drug].
+///
+/// Prefers explicit per-route clinical potency ratios from `routeDosageTiers`
+/// when both routes define distinct tiers, otherwise uses the relative
+/// systemic bioavailability ratio `F(fromRoute) / F(toRoute)`.
+double resolveRouteEquivalenceFactor(
+  DrugRecord drug, {
+  required String fromRoute,
+  required String toRoute,
+  double weightKg = 60.0,
+}) {
+  final from = (fromRoute.isEmpty ? 'oral' : fromRoute).trim().toLowerCase();
+  final to = (toRoute.isEmpty ? 'oral' : toRoute).trim().toLowerCase();
+  if (from == to) return 1.0;
+
+  final routeTiers = drug.routeDosageTiers;
+  if (routeTiers != null && routeTiers.isNotEmpty) {
+    DosageTiers? lookup(String key) {
+      for (final entry in routeTiers.entries) {
+        if (entry.key.trim().toLowerCase() == key) return entry.value;
+      }
+      return null;
+    }
+
+    final fromTier = lookup(from) ?? (from == 'oral' ? drug.dosageTiers : null);
+    final toTier = lookup(to) ?? (to == 'oral' ? drug.dosageTiers : null);
+    if (fromTier != null &&
+        toTier != null &&
+        !identical(fromTier, toTier) &&
+        fromTier.common > 0 &&
+        toTier.common > 0) {
+      final density = drug.parameters['density_g_per_ml'] ?? 1.0;
+      final fromCommonMg = doseToMg(
+        fromTier.common,
+        fromTier.unit,
+        densityGPerMl: density,
+        weightKg: weightKg,
+      );
+      final toCommonMg = doseToMg(
+        toTier.common,
+        toTier.unit,
+        densityGPerMl: density,
+        weightKg: weightKg,
+      );
+      if (fromCommonMg > 1e-9 && toCommonMg > 1e-9) {
+        return (toCommonMg / fromCommonMg).clamp(0.05, 20.0);
+      }
+    }
+  }
+
+  final fFrom = resolveRouteBioavailability(drug, from);
+  final fTo = resolveRouteBioavailability(drug, to);
+  if (fTo <= 1e-9) return 1.0;
+  return (fFrom / fTo).clamp(0.05, 20.0);
+}
+
 ({DoseSeverityTier? tier, double tierLoad, bool hasMeasuredDose})
 _evaluateActiveDrugLoad({
   required DrugRecord drug,
@@ -523,8 +645,8 @@ _evaluateActiveDrugLoad({
   if (activeDoses.isEmpty) {
     return (tier: null, tierLoad: 0.0, hasMeasuredDose: false);
   }
-  final primaryRoute = activeDoses.last.route;
-  final tiers = getDosageTiers(drug, primaryRoute);
+  final baselineRoute = resolveTierBaselineRoute(drug, activeDoses);
+  final tiers = getDosageTiers(drug, baselineRoute);
   if (tiers == null) {
     return (tier: null, tierLoad: 1.0, hasMeasuredDose: false);
   }
@@ -540,8 +662,14 @@ _evaluateActiveDrugLoad({
     final decayWeight = dt <= 1.0
         ? 1.0
         : math.pow(0.5, (dt - 1.0) / hl).toDouble().clamp(0.05, 1.0);
+    final routeEq = resolveRouteEquivalenceFactor(
+      drug,
+      fromRoute: d.route,
+      toRoute: baselineRoute,
+      weightKg: weightKg,
+    );
     totalInTierUnit += mgToDoseUnit(
-      d.doseAmount * decayWeight,
+      d.doseAmount * decayWeight * routeEq,
       tiers.unit,
       densityGPerMl: density,
       weightKg: weightKg,

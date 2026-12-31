@@ -50,13 +50,13 @@ List<(double, double)> buildRatioInterpolator(
 
   final points = <(double, double)>[];
   for (final lab in labs) {
-    final obs = convertConcentration(
+    final obs = tryConvertConcentration(
       lab.concValue,
       lab.unit,
       simUnit,
       molecularWeight,
     );
-    if (!obs.isFinite || obs <= 0) continue;
+    if (obs == null || !obs.isFinite || obs <= 0) continue;
     final pred = interpolateConcentration(simTimeH, simConc, lab.timeH);
     if (pred == null || pred < _minSimConc) continue;
     final ratio = (obs / pred).clamp(_minRatio, _maxRatio);
@@ -184,13 +184,13 @@ OUKalmanResult buildOUKalman(
   final labObs = <(double, double)>[];
   for (final lab in labs) {
     if (lab.timeH < tMin || lab.timeH > tMax) continue;
-    final obs = convertConcentration(
+    final obs = tryConvertConcentration(
       lab.concValue,
       lab.unit,
       simUnit,
       molecularWeight,
     );
-    if (!obs.isFinite || obs <= 0) continue;
+    if (obs == null || !obs.isFinite || obs <= 0) continue;
     final pred = interpolateConcentration(simTimeH, simConc, lab.timeH);
     if (pred == null || pred < _minSimConc) continue;
     final z = math.log(obs) - math.log(pred);
