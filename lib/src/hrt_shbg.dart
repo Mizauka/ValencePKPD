@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'physiology.dart';
 import 'pk/depot.dart' show resolveSublingualTheta;
+import 'pk/math.dart' show stable2StepAmount;
 import 'types.dart';
 import 'units.dart';
 
@@ -261,6 +262,30 @@ class E2ShbgPrediction {
         bioavailableE2Percent: 0.0,
       );
     }
+    if (epochH < timeH.first) {
+      return (
+        shbgNmolL: shbgNmolL.first,
+        freeE2PgMl: 0.0,
+        freeE2Percent: 0.0,
+        bioavailableE2PgMl: 0.0,
+        bioavailableE2Percent: 0.0,
+      );
+    }
+    if (epochH > timeH.last) {
+      final dtTail = epochH - timeH.last;
+      final anchoredBaseline = shbgNmolL.first;
+      final decayedShbg =
+          anchoredBaseline +
+          (shbgNmolL.last - anchoredBaseline) *
+              math.exp(-_kShbgDegPerH * dtTail);
+      return (
+        shbgNmolL: decayedShbg,
+        freeE2PgMl: 0.0,
+        freeE2Percent: 0.0,
+        bioavailableE2PgMl: 0.0,
+        bioavailableE2Percent: 0.0,
+      );
+    }
     return (
       shbgNmolL: _interpSeries(timeH, shbgNmolL, epochH),
       freeE2PgMl: _interpSeries(timeH, freeE2PgMl, epochH),
@@ -274,14 +299,20 @@ class E2ShbgPrediction {
 /// Computes the BMI / body-fat adiposity modulation multiplier on baseline
 /// hepatic SHBG synthesis (higher BMI/adiposity suppresses SHBG via insulin /
 /// hepatic lipid signaling).
+///
+/// Explicit body composition (`bodyFatPercent` or `leanBodyMassKgOverride`)
+/// takes precedence over BMI-only approximation, matching [UserPhysiology].
 double computeAdiposityShbgFactor(UserPhysiology physiology) {
+  if (physiology.validBodyFatPercent != null ||
+      physiology.validLeanBodyMassOverrideKg != null) {
+    final bf = physiology.effectiveBodyFatPercent;
+    if (bf != null && bf.isFinite) {
+      return math.exp(-0.022 * (bf - 25.0)).clamp(0.45, 1.55);
+    }
+  }
   final bmi = physiology.bmi;
   if (bmi != null && bmi.isFinite && bmi > 0) {
     return math.exp(-0.032 * (bmi - 22.0)).clamp(0.45, 1.55);
-  }
-  final bf = physiology.effectiveBodyFatPercent;
-  if (bf != null && bf.isFinite) {
-    return math.exp(-0.022 * (bf - 25.0)).clamp(0.45, 1.55);
   }
   return 1.0;
 }
@@ -420,12 +451,14 @@ E2ShbgPrediction? predictE2HrtShbg({
     }
   }
 
-  // Extract E2 oral/sublingual portal events and check for active progestin/CPA.
+  // Extract E2 oral/sublingual portal events and causal CPA/MPA timestamps.
   final portalDoses = <({double timeH, double swallowedE2Mg, double ka})>[];
+  final cpaMpaTimesH = <double>[];
   var recentTotalE2EquivMg = 0.0;
   var recentSwallowedE2Mg = 0.0;
   final recentWindowStart = refNowH - 24.0 * 14.0;
-  var hasActiveCpaOrMpa = false;
+  double? firstE2DoseTimeH;
+  var hasPastPortalDose = false;
 
   for (final d in doses) {
     final route = (d.route.isEmpty ? 'oral' : d.route).toLowerCase();
@@ -435,13 +468,11 @@ E2ShbgPrediction? predictE2HrtShbg({
 
     final gUp = drug.groupId.trim().toUpperCase();
     final idLow = drug.drugId.toLowerCase();
-    if ((gUp == 'CPA' ||
-            idLow == 'hrt_cpa' ||
-            idLow == 'hrt_mpa' ||
-            gUp == 'MPA') &&
-        d.timestamp >= refNowH - 24.0 * 14.0 &&
-        d.timestamp <= refNowH + 24.0) {
-      hasActiveCpaOrMpa = true;
+    if (gUp == 'CPA' ||
+        idLow == 'hrt_cpa' ||
+        idLow == 'hrt_mpa' ||
+        gUp == 'MPA') {
+      cpaMpaTimesH.add(d.timestamp);
     }
 
     if (!_isE2Drug(drug)) continue;
@@ -460,6 +491,12 @@ E2ShbgPrediction? predictE2HrtShbg({
             : 0.0;
     final totalDoseEquiv = e2EquivMg > 0 ? e2EquivMg : patchDailyMg;
 
+    if (totalDoseEquiv > 0 && d.timestamp <= refNowH) {
+      if (firstE2DoseTimeH == null || d.timestamp < firstE2DoseTimeH) {
+        firstE2DoseTimeH = d.timestamp;
+      }
+    }
+
     double swallowedFrac = 0.0;
     if (route == 'oral') {
       swallowedFrac = 1.0;
@@ -471,7 +508,7 @@ E2ShbgPrediction? predictE2HrtShbg({
       swallowedFrac = 1.0 - theta;
     }
 
-    if (d.timestamp >= recentWindowStart && d.timestamp <= refNowH + 12.0) {
+    if (d.timestamp >= recentWindowStart && d.timestamp <= refNowH) {
       recentTotalE2EquivMg += totalDoseEquiv;
       recentSwallowedE2Mg += e2EquivMg * swallowedFrac;
     }
@@ -482,6 +519,9 @@ E2ShbgPrediction? predictE2HrtShbg({
           drug.parameters['oral_ka'] ??
           drug.parameters['ka'] ??
           0.32;
+      if (d.timestamp <= refNowH) {
+        hasPastPortalDose = true;
+      }
       portalDoses.add((
         timeH: d.timestamp,
         swallowedE2Mg: e2EquivMg * swallowedFrac,
@@ -490,46 +530,54 @@ E2ShbgPrediction? predictE2HrtShbg({
     }
   }
   portalDoses.sort((a, b) => a.timeH.compareTo(b.timeH));
+  cpaMpaTimesH.sort();
 
   final oralFirstPassFraction = recentTotalE2EquivMg > 1e-9
       ? (recentSwallowedE2Mg / recentTotalE2EquivMg).clamp(0.0, 1.0)
-      : (portalDoses.isNotEmpty ? 1.0 : 0.0);
+      : (hasPastPortalDose ? 1.0 : 0.0);
 
   // Baseline SHBG adjusted for BMI / body fat unless explicitly overridden.
-  final adiposityFactor = computeAdiposityShbgFactor(physiology);
-  final baselineShbg = physiology.validBaselineShbgNmolL != null
+  final hasCustomBaseline = physiology.validBaselineShbgNmolL != null;
+  final rawAdiposityFactor = computeAdiposityShbgFactor(physiology);
+  final effectiveAdiposityFactor = hasCustomBaseline ? 1.0 : rawAdiposityFactor;
+  final baselineShbg = hasCustomBaseline
       ? physiology.validBaselineShbgNmolL!.clamp(8.0, 250.0)
-      : (kDefaultBaselineShbgNmolL * adiposityFactor).clamp(15.0, 95.0);
+      : (kDefaultBaselineShbgNmolL * rawAdiposityFactor).clamp(15.0, 95.0);
 
-  // Precompute instantaneous portal hepatic E2 delivery rate (mg/24h equiv)
-  // smoothed through an intra-hepatic estrogen-receptor signaling pool (k_p = 0.06 h^-1).
+  // Precompute intra-hepatic portal E2 signaling pool (mg/24h equiv) via exact
+  // analytical Bateman solution of:
+  //   dG/dt = -k_a * G,  dP/dt = k_p * (24 * k_a * G - P),  k_p = 0.06 h^-1
+  // Guaranteeing strict causality (0 before dose), grid-independent mass
+  // conservation, and full tail capture for slow-ka oral esters (e.g. EV 0.05).
   final portalDailyLoad = List<double>.filled(grid.length, 0.0);
   if (portalDoses.isNotEmpty) {
     const kPortalPool = 0.06; // h^-1 (~11.5 h hepatic transcriptional integration)
-    var pool = 0.0;
-
-    double evalPortalFluxMgPerDay(double t) {
-      var fluxPerH = 0.0;
-      for (final pd in portalDoses) {
+    final maxTaus = [
+      for (final pd in portalDoses)
+        math.max(96.0, 16.0 / math.min(pd.ka, kPortalPool)),
+    ];
+    var startDoseIdx = 0;
+    for (var i = 0; i < grid.length; i++) {
+      final t = grid[i];
+      while (startDoseIdx < portalDoses.length &&
+          (t - portalDoses[startDoseIdx].timeH) > maxTaus[startDoseIdx]) {
+        startDoseIdx++;
+      }
+      var poolMg = 0.0;
+      for (var j = startDoseIdx; j < portalDoses.length; j++) {
+        final pd = portalDoses[j];
         final tau = t - pd.timeH;
-        if (tau < 0) break;
-        if (tau > 48.0) continue;
-        fluxPerH += pd.swallowedE2Mg * pd.ka * math.exp(-pd.ka * tau);
+        if (tau <= 0) break;
+        if (tau > maxTaus[j]) continue;
+        poolMg += stable2StepAmount(
+          tau,
+          pd.swallowedE2Mg,
+          1.0,
+          pd.ka,
+          kPortalPool,
+        );
       }
-      return fluxPerH * 24.0;
-    }
-
-    var prevFlux = evalPortalFluxMgPerDay(grid.first);
-    portalDailyLoad[0] = pool;
-    for (var i = 1; i < grid.length; i++) {
-      final dt = grid[i] - grid[i - 1];
-      final curFlux = evalPortalFluxMgPerDay(grid[i]);
-      if (dt > 0) {
-        final midFlux = 0.5 * (prevFlux + curFlux);
-        pool = midFlux + (pool - midFlux) * math.exp(-kPortalPool * dt);
-      }
-      portalDailyLoad[i] = math.max(0.0, pool);
-      prevFlux = curFlux;
+      portalDailyLoad[i] = math.max(0.0, 24.0 * kPortalPool * poolMg);
     }
   }
 
@@ -543,7 +591,21 @@ E2ShbgPrediction? predictE2HrtShbg({
   const hillSys = 1.15;
   const eMaxHep = 3.2;
   const ec50HepMgPerDay = 2.5;
-  final progestinMod = hasActiveCpaOrMpa ? 0.90 : 1.0;
+  const cpaActiveWindowH = 24.0 * 14.0;
+  var cpaCursor = 0;
+
+  double progestinModAt(double t) {
+    if (cpaMpaTimesH.isEmpty) return 1.0;
+    while (cpaCursor + 1 < cpaMpaTimesH.length &&
+        cpaMpaTimesH[cpaCursor + 1] <= t) {
+      cpaCursor++;
+    }
+    final latest = cpaMpaTimesH[cpaCursor];
+    if (latest <= t && (t - latest) <= cpaActiveWindowH) {
+      return 0.90;
+    }
+    return 1.0;
+  }
 
   double computeTargetShbgAt(int idx) {
     final cE2 = e2PgMl[idx];
@@ -556,6 +618,7 @@ E2ShbgPrediction? predictE2HrtShbg({
     final stimHep = pLoad > 0
         ? eMaxHep * pLoad / (ec50HepMgPerDay + pLoad)
         : 0.0;
+    final progestinMod = progestinModAt(grid[idx]);
     var androgenMod = 1.0;
     if (tNgdL != null && tNgdL[idx] > 100.0) {
       final ct = tNgdL[idx];
@@ -587,9 +650,14 @@ E2ShbgPrediction? predictE2HrtShbg({
   }
 
   // Optional SHBG lab anchoring (Bayesian log-ratio shrinkage toward observed SHBG).
+  // Strictly ignores labs outside the active simulation window or in the future
+  // so unlogged historical regimens cannot clamp onto baseline and inflate scale.
   final shbgLabs = <({double timeH, double valueNmolL})>[];
   for (final lab in labResults) {
     if (!_isShbgLab(lab)) continue;
+    if (lab.timeH < grid.first || lab.timeH > grid.last || lab.timeH > refNowH) {
+      continue;
+    }
     final val = _convertShbgLabToNmolL(lab);
     if (val != null && val >= 5.0 && val <= 400.0) {
       shbgLabs.add((timeH: lab.timeH, valueNmolL: val));
@@ -607,7 +675,8 @@ E2ShbgPrediction? predictE2HrtShbg({
       final pred = _interpSeries(grid, rawShbgSeries, obs.timeH);
       if (pred <= 1e-6) continue;
       final ageDays = math.max(0.0, (refNowH - obs.timeH) / 24.0);
-      final w = math.exp(-ageDays / 90.0).clamp(0.15, 1.0);
+      final w = math.exp(-ageDays / 90.0).clamp(0.0, 1.0);
+      if (w <= 1e-6) continue;
       sumWLogRatio += w * math.log(obs.valueNmolL / pred);
       sumW += w;
       labAnchorCount++;
@@ -641,9 +710,14 @@ E2ShbgPrediction? predictE2HrtShbg({
   }
 
   // Projected steady-state SHBG: time-weighted average of target SHBG over the
-  // trailing 7 days up to refNowH (or available active window).
-  final ssWinStart = math.max(grid.first, refNowH - 168.0);
+  // trailing 7 days up to refNowH, starting no earlier than the first active E2
+  // dose so the 24h pre-dose simulation pad never dilutes newly started regimens,
+  // and reverting to baselineShbg over any post-horizon cleared tail.
+  final activeStartH = firstE2DoseTimeH != null
+      ? math.max(grid.first, firstE2DoseTimeH)
+      : grid.first;
   final ssWinEnd = math.min(grid.last, refNowH);
+  final ssWinStart = math.min(ssWinEnd, math.max(activeStartH, refNowH - 168.0));
   var ssWeightedSum = 0.0;
   var ssDur = 0.0;
   for (var i = 1; i < grid.length; i++) {
@@ -654,14 +728,41 @@ E2ShbgPrediction? predictE2HrtShbg({
     ssWeightedSum += 0.5 * (targetSeries[i - 1] + targetSeries[i]) * dt;
     ssDur += dt;
   }
+  if (refNowH > grid.last) {
+    final postStart = math.max(grid.last, refNowH - 168.0);
+    final postDt = math.max(0.0, refNowH - postStart);
+    if (postDt > 0) {
+      ssWeightedSum += baselineShbg * postDt;
+      ssDur += postDt;
+    }
+  }
   final steadyStateRaw = ssDur > 1e-6
       ? (ssWeightedSum / ssDur)
-      : _interpSeries(grid, targetSeries, refNowH);
+      : (refNowH > grid.last || refNowH < grid.first
+            ? baselineShbg
+            : _interpSeries(grid, targetSeries, refNowH));
   final steadyStateShbg = (steadyStateRaw * labScale).clamp(6.0, 350.0);
 
-  final currentShbg = _interpSeries(grid, finalShbg, refNowH);
-  final currentTotalE2 = _interpSeries(grid, e2PgMl, refNowH);
-  final currentT = tNgdL != null ? _interpSeries(grid, tNgdL, refNowH) : 0.0;
+  final double currentShbg;
+  final double currentTotalE2;
+  final double currentT;
+  if (refNowH > grid.last) {
+    final dtTail = refNowH - grid.last;
+    final rawAtNow =
+        baselineShbg +
+        (rawShbgSeries.last - baselineShbg) * math.exp(-_kShbgDegPerH * dtTail);
+    currentShbg = (rawAtNow * labScale).clamp(6.0, 350.0);
+    currentTotalE2 = 0.0;
+    currentT = 0.0;
+  } else if (refNowH < grid.first) {
+    currentShbg = finalShbg.first;
+    currentTotalE2 = 0.0;
+    currentT = 0.0;
+  } else {
+    currentShbg = _interpSeries(grid, finalShbg, refNowH);
+    currentTotalE2 = _interpSeries(grid, e2PgMl, refNowH);
+    currentT = tNgdL != null ? _interpSeries(grid, tNgdL, refNowH) : 0.0;
+  }
   final currentEq = solveVermeulenFreeHormones(
     totalE2PgMl: currentTotalE2,
     totalTNgdL: currentT,
@@ -689,6 +790,6 @@ E2ShbgPrediction? predictE2HrtShbg({
     labAnchorCount: labAnchorCount,
     isE2Calibrated: isE2Calibrated,
     oralFirstPassFraction: oralFirstPassFraction,
-    adiposityShbgFactor: adiposityFactor,
+    adiposityShbgFactor: effectiveAdiposityFactor,
   );
 }
