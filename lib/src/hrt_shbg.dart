@@ -653,9 +653,12 @@ E2ShbgPrediction? predictE2HrtShbg({
         : 0.0;
     final progestinMod = progestinModAt(grid[idx]);
     var androgenMod = 1.0;
-    if (tNgdL != null && tNgdL[idx] > 100.0) {
-      final ct = tNgdL[idx];
-      androgenMod = 1.0 / (1.0 + 0.45 * (ct / (ct + 350.0)));
+    if (tNgdL != null && tNgdL[idx] > 70.0) {
+      // Smooth continuous androgenic SHBG damping above suppressed/female
+      // threshold (~70 ng/dL), avoiding a discontinuous step jump at 100 ng/dL.
+      final excessT = tNgdL[idx] - 70.0;
+      final e2Sq = excessT * excessT;
+      androgenMod = 1.0 / (1.0 + 0.45 * (e2Sq / (e2Sq + 280.0 * 280.0)));
     }
     final rawTarget =
         baselineShbg *

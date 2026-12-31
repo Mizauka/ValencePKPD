@@ -645,6 +645,7 @@ class DrugRecord {
     required this.displayUnit,
     required this.molecularWeight,
     required this.depotModel,
+    this.isParent = false,
     this.allometricWeight = false,
     this.trackedOnly = false,
     this.estimatedPk = false,
@@ -677,6 +678,11 @@ class DrugRecord {
   final String displayUnit;
   final double molecularWeight;
   final bool depotModel;
+
+  /// Explicit marker identifying the active parent moiety inside a shared
+  /// [groupId] (e.g., base Estradiol vs estradiol esters, elemental Lithium vs
+  /// Lithium Carbonate), eliminating map-order dependence in molar scaling.
+  final bool isParent;
   final bool allometricWeight;
   final bool trackedOnly;
   final bool estimatedPk;
@@ -945,6 +951,7 @@ class DrugRecord {
       displayUnit: raw['display_unit']?.toString() ?? '',
       molecularWeight: (raw['molecular_weight'] as num?)?.toDouble() ?? 0.0,
       depotModel: raw['depot_model'] == true,
+      isParent: raw['is_parent'] == true,
       allometricWeight: raw['allometric_weight'] == true,
       trackedOnly: trackedOnly,
       estimatedPk: raw['estimated_pk'] == true,
@@ -988,6 +995,7 @@ class DrugRecord {
     'display_unit': displayUnit,
     'molecular_weight': molecularWeight,
     'depot_model': depotModel,
+    if (isParent) 'is_parent': true,
     if (allometricWeight) 'allometric_weight': true,
     if (trackedOnly) 'tracked_only': true,
     if (estimatedPk) 'estimated_pk': true,
@@ -1098,6 +1106,7 @@ class CalibrationBand {
     required this.ci95High,
     required this.ci68Low,
     required this.ci68High,
+    this.hasUncertaintyBand = true,
   });
 
   final List<double> calibrated;
@@ -1105,6 +1114,10 @@ class CalibrationBand {
   final List<double> ci95High;
   final List<double> ci68Low;
   final List<double> ci68High;
+
+  /// False for deterministic point-ratio interpolation where credible intervals
+  /// are unavailable (avoiding misleading zero-width "certainty" bands).
+  final bool hasUncertaintyBand;
 }
 
 class LabResult {

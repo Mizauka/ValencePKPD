@@ -24,7 +24,7 @@ double biExponentialAmount(
   final alpha = baseAlpha * safeAllo;
   final beta = baseBeta * safeAllo;
 
-  final wFast = parameters['w_fast'] ?? 5.2786;
+  var wFast = parameters['w_fast'] ?? 5.2786;
   final double wSlow;
   if (parameters['w_slow'] != null) {
     wSlow = parameters['w_slow']!;
@@ -48,7 +48,16 @@ double biExponentialAmount(
           : 0.21;
       invK10Base = vdPerKg / clPerKg;
     }
-    wSlow = ((invK10Base / safeAllo) - wFast / alpha) * beta;
+    final targetInvK10 = invK10Base / safeAllo;
+    final derivedSlow = (targetInvK10 - wFast / alpha) * beta;
+    if (derivedSlow >= 0) {
+      wSlow = derivedSlow;
+    } else {
+      // Guard against negative slow-phase weight inflating AUC when wFast/alpha
+      // already exceeds Vd/CL: rescale wFast to conserve AUC = D*F/CL.
+      wFast = math.max(0.0, targetInvK10 * alpha);
+      wSlow = 0.0;
+    }
   }
 
   final fast = wFast > 0
@@ -64,6 +73,14 @@ double biExponentialAmount(
 /// First-order parent -> active metabolite cascade amount (mg of metabolite)
 /// evaluated via [stable3StepAmount] (for extravascular absorption `ka > 0`)
 /// or [stable2StepAmount] (for IV bolus `isIvBolus == true`).
+///
+/// Exact mass-balance ODE:
+///   dA_g/dt = -ka * A_g
+///   dA_p/dt = ka * A_g - k_ep * A_p
+///   dA_m/dt = f_m * k_ep * A_p - k_em * A_m   (or k_form * A_p when kForm != k_ep)
+///
+/// The second compartment pole is strictly the parent's total elimination rate
+/// [parentKe] (falling back to [kForm] only when omitted for legacy callers).
 double activeMetaboliteAmount({
   required double tau,
   required double doseMg,
@@ -72,6 +89,7 @@ double activeMetaboliteAmount({
   required double kForm,
   required double kElimMet,
   required double formationFrac,
+  double? parentKe,
   double molarMassRatio = 1.0,
   bool isIvBolus = false,
 }) {
@@ -83,12 +101,16 @@ double activeMetaboliteAmount({
       kElimMet <= 0) {
     return 0.0;
   }
+  final effectiveParentKe =
+      (parentKe != null && parentKe.isFinite && parentKe > 0)
+          ? parentKe
+          : kForm;
   final fMet = parentF * formationFrac * molarMassRatio;
   if (fMet <= 0 || !fMet.isFinite) return 0.0;
   if (isIvBolus || ka <= 0) {
-    return stable2StepAmount(tau, doseMg, fMet, kForm, kElimMet);
+    return stable2StepAmount(tau, doseMg, fMet, effectiveParentKe, kElimMet);
   }
-  return stable3StepAmount(tau, doseMg, fMet, ka, kForm, kElimMet);
+  return stable3StepAmount(tau, doseMg, fMet, ka, effectiveParentKe, kElimMet);
 }
 
 double ivBolusAmount(double tau, double doseMg, double ke, [double f = 1.0]) {

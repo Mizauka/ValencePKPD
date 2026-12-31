@@ -108,6 +108,18 @@ Map<String, double> _scaleClearanceParamMap(
   if (kClear != null && kClear > 0) {
     out['k_clear'] = kClear * clMultiplier;
   }
+  final depotCl = out['depot_clearance'];
+  if (depotCl != null && depotCl > 0) {
+    out['depot_clearance'] = depotCl * clMultiplier;
+  }
+  final oralKe = out['oral_ke'];
+  if (oralKe != null && oralKe > 0) {
+    out['oral_ke'] = oralKe * clMultiplier;
+  }
+  final slKElim = out['sl_k_elim'];
+  if (slKElim != null && slKElim > 0) {
+    out['sl_k_elim'] = slKElim * clMultiplier;
+  }
   final k3 = out['k3'];
   if (k3 != null && k3 > 0) {
     out['k3'] = k3 * clMultiplier;
@@ -120,6 +132,18 @@ Map<String, double> _scaleClearanceParamMap(
     if (beta != null && beta > 0) {
       out['beta'] = beta * clMultiplier;
     }
+  }
+  final alpha = out['alpha'];
+  if (alpha != null && alpha > 0) {
+    out['alpha'] = alpha * clMultiplier;
+  }
+  final clTotal = out['cl_l_per_h'];
+  if (clTotal != null && clTotal > 0) {
+    out['cl_l_per_h'] = clTotal * clMultiplier;
+  }
+  final clPerKg = out['cl_per_kg'];
+  if (clPerKg != null && clPerKg > 0) {
+    out['cl_per_kg'] = clPerKg * clMultiplier;
   }
   return out;
 }
@@ -149,6 +173,7 @@ DrugRecord _scaleDrugClearance(DrugRecord drug, double clMultiplier) {
     displayUnit: drug.displayUnit,
     molecularWeight: drug.molecularWeight,
     depotModel: drug.depotModel,
+    isParent: drug.isParent,
     allometricWeight: drug.allometricWeight,
     trackedOnly: drug.trackedOnly,
     estimatedPk: drug.estimatedPk,
@@ -282,6 +307,41 @@ IndividualPkMapEstimate? estimateIndividualPkMap({
   );
 }
 
+DrugRecord? _findDeterministicGroupParent(
+  String groupId,
+  Map<String, DrugRecord> drugsById,
+) {
+  if (groupId.isEmpty) return null;
+  final candidates = <DrugRecord>[];
+  for (final drug in drugsById.values) {
+    if (drug.groupId == groupId && !drug.trackedOnly) {
+      candidates.add(drug);
+    }
+  }
+  if (candidates.isEmpty) return null;
+
+  // 1. Explicit `is_parent: true` marker always wins (tie-break by drugId).
+  final explicit = candidates.where((d) => d.isParent).toList()
+    ..sort((a, b) => a.drugId.compareTo(b.drugId));
+  if (explicit.isNotEmpty) return explicit.first;
+
+  // 2. Otherwise pick the non-depot member with the lowest positive MW
+  //    (free base/acid parent is lighter than salts/esters), breaking ties
+  //    deterministically by drugId instead of Map insertion order.
+  final nonDepot = candidates.where((d) => !d.depotModel).toList();
+  if (nonDepot.isNotEmpty) {
+    nonDepot.sort((a, b) {
+      final mwA = a.molecularWeight > 0 ? a.molecularWeight : double.infinity;
+      final mwB = b.molecularWeight > 0 ? b.molecularWeight : double.infinity;
+      final cmp = mwA.compareTo(mwB);
+      if (cmp != 0) return cmp;
+      return a.drugId.compareTo(b.drugId);
+    });
+    return nonDepot.first;
+  }
+  return null;
+}
+
 double _computeMolarFactor(
   DrugRecord drug,
   Map<String, DrugRecord> drugsById,
@@ -290,15 +350,13 @@ double _computeMolarFactor(
   if (eq != null && eq > 0) return eq;
   if (drug.groupId.isEmpty || drug.molecularWeight <= 0) return 1.0;
 
-  for (final other in drugsById.values) {
-    if (other.groupId == drug.groupId &&
-        other.drugId != drug.drugId &&
-        !other.depotModel &&
-        other.molecularWeight > 0) {
-      return other.molecularWeight / drug.molecularWeight;
-    }
+  final parent = _findDeterministicGroupParent(drug.groupId, drugsById);
+  if (parent == null ||
+      parent.drugId == drug.drugId ||
+      parent.molecularWeight <= 0) {
+    return 1.0;
   }
-  return 1.0;
+  return parent.molecularWeight / drug.molecularWeight;
 }
 
 DrugRecord _resolveGroupParent(
@@ -306,13 +364,8 @@ DrugRecord _resolveGroupParent(
   List<({DoseRecord dose, DrugRecord drug})> items,
   Map<String, DrugRecord> drugsById,
 ) {
-  if (groupId.isNotEmpty) {
-    for (final drug in drugsById.values) {
-      if (drug.groupId == groupId && !drug.depotModel && !drug.trackedOnly) {
-        return drug;
-      }
-    }
-  }
+  final found = _findDeterministicGroupParent(groupId, drugsById);
+  if (found != null) return found;
   return items.first.drug;
 }
 
@@ -639,20 +692,28 @@ SimulationOutput? _simulateGroup({
           ),
       ],
     );
-    final concentrations = simulateWidmarkAlcohol(
+    final rawConcMgDl = simulateWidmarkAlcohol(
       timeH,
       widmarkDoses,
       weightKg,
       parent.parameters,
       widmarkROverride: effectiveWidmarkR,
     );
+    final resolvedUnit = displayUnit.isNotEmpty ? displayUnit : 'mg/dL';
+    final unitFactor = normalizeUnitKey(resolvedUnit) == 'mg/dl'
+        ? 1.0
+        : (tryConvertConcentration(1.0, 'mg/dL', resolvedUnit, molecularWeight) ??
+              1.0);
+    final concentrations = (unitFactor - 1.0).abs() > 1e-12
+        ? [for (final c in rawConcMgDl) c * unitFactor]
+        : rawConcMgDl;
     return SimulationOutput(
       timeH: timeH,
       concentrations: concentrations,
       drugName: drugName,
       zhName: zhName,
       groupId: groupId,
-      displayUnit: displayUnit.isNotEmpty ? displayUnit : 'mg/dL',
+      displayUnit: resolvedUnit,
       molecularWeight: molecularWeight,
     );
   }
@@ -900,9 +961,9 @@ SimulationOutput? _simulateGroup({
       ? 24.0 * 30.0
       : (anyLongActing ? 24.0 * 14.0 : 24.0 * 7.0);
   // Ensure the simulation window extends far enough (~16 half-lives, capped at
-  // 60 days for elimination tail) and never truncates active patch/pellet wear.
+  // 180 days for ultra-long depots/amiodarone) and never truncates patch wear.
   final halfLifePad = maxHalfLifeH > 0
-      ? math.min(24.0 * 60.0, maxHalfLifeH * 16.0)
+      ? math.min(24.0 * 180.0, maxHalfLifeH * 16.0)
       : 0.0;
   final padAfter = math.max(basePadAfter, halfLifePad);
 
@@ -1338,6 +1399,7 @@ _buildActiveMetaboliteKernel({
             mergedParams['k10'] ??
             mergedParams['beta'] ??
             0.1);
+  final parentKe = parentKeBase * alloFactor;
   final kForm =
       ((met.kForm != null && met.kForm! > 0) ? met.kForm! : parentKeBase) *
       alloFactor;
@@ -1368,7 +1430,7 @@ _buildActiveMetaboliteKernel({
 
   final rates = <double>[
     if (!isIvBolus && ka > 0) ka,
-    kForm,
+    parentKe,
     kElimMet,
   ];
   final minRate = rates.reduce(math.min);
@@ -1384,6 +1446,7 @@ _buildActiveMetaboliteKernel({
           parentF: parentF,
           ka: ka,
           kForm: kForm,
+          parentKe: parentKe,
           kElimMet: kElimMet,
           formationFrac: met.formationFrac,
           molarMassRatio: mwRatio,

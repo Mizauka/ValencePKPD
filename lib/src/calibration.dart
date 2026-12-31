@@ -491,6 +491,7 @@ CalibrationBand? generateCalibrationBand(
     ci95High: List<double>.from(calibrated),
     ci68Low: List<double>.from(calibrated),
     ci68High: List<double>.from(calibrated),
+    hasUncertaintyBand: false,
   );
 }
 
