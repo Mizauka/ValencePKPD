@@ -235,6 +235,10 @@ SimulationOutput? _simulateGroup({
     if (estHalfLife.isFinite && estHalfLife > maxHalfLifeH) {
       maxHalfLifeH = estHalfLife;
     }
+    final metHl = item.drug.activeMetabolite?.halfLife ?? 0.0;
+    if (metHl.isFinite && metHl > maxHalfLifeH) {
+      maxHalfLifeH = metHl;
+    }
     final ts = item.dose.timestamp;
     if (ts < minT) minT = ts;
     if (ts > maxT) maxT = ts;
@@ -245,10 +249,10 @@ SimulationOutput? _simulateGroup({
       ? 24.0 * 30.0
       : (anyLongActing ? 24.0 * 14.0 : 24.0 * 7.0);
   // Ensure the simulation window extends far enough (~16 half-lives, capped at
-  // 45 days) for exponential clearance to reach effectively zero instead of
-  // truncating mid-tail.
+  // 60 days) for exponential clearance (including long-lived active
+  // metabolites) to reach effectively zero instead of truncating mid-tail.
   final halfLifePad = maxHalfLifeH > 0
-      ? math.min(24.0 * 45.0, maxHalfLifeH * 16.0)
+      ? math.min(24.0 * 60.0, maxHalfLifeH * 16.0)
       : 0.0;
   final padAfter = math.max(basePadAfter, halfLifePad);
   final startTime = minT - padBefore;
@@ -271,6 +275,14 @@ SimulationOutput? _simulateGroup({
           double Function(double tau, double doseMg) evalAmount,
           double maxTau,
         })
+      >{};
+  final metKernelCache =
+      <
+        String,
+        ({
+          double Function(double tau, double doseMg) evalAmount,
+          double maxTau,
+        })?
       >{};
   final molarCache = <String, double>{};
 
@@ -300,12 +312,40 @@ SimulationOutput? _simulateGroup({
       ex,
       wearH,
       alloFactor,
+      weightKg,
     );
     kernelCache[cacheKey] = built;
     return built;
   }
 
+  ({double Function(double tau, double doseMg) evalAmount, double maxTau})?
+  getMetaboliteKernel(DrugRecord drug, String route) {
+    if (drug.activeMetabolite == null) return null;
+    final cacheKey = '${drug.drugId}::$route';
+    if (metKernelCache.containsKey(cacheKey)) return metKernelCache[cacheKey];
+    final molarFactor = molarCache.putIfAbsent(
+      drug.drugId,
+      () => _computeMolarFactor(drug, drugsById),
+    );
+    final alloFactor = drug.allometricWeight
+        ? allometricClearanceFactor(weightKg)
+        : 1.0;
+    final built = _buildActiveMetaboliteKernel(
+      drug: drug,
+      route: route,
+      molarFactor: molarFactor,
+      alloFactor: alloFactor,
+      parentVdPerKg: vdPerKg,
+      displayUnit: displayUnit,
+      parentMolecularWeight: molecularWeight,
+    );
+    metKernelCache[cacheKey] = built;
+    return built;
+  }
+
   final totalMg = Float64List(steps);
+  Float64List? metEquivMg;
+  String? activeMetName;
 
   for (final item in activeItems) {
     final route = (item.dose.route.isEmpty ? 'oral' : item.dose.route)
@@ -359,19 +399,38 @@ SimulationOutput? _simulateGroup({
         : item.dose;
 
     final kernel = getKernel(item.drug, normalizedDose, wearH);
-    if (kernel.maxTau <= 0) continue;
-
     final t0 = item.dose.timestamp;
-    final iStart = math.max(0, ((t0 - startTime) * invStep).ceil());
-    final iEnd = math.min(
-      steps - 1,
-      ((t0 + kernel.maxTau - startTime) * invStep).floor(),
-    );
+    if (kernel.maxTau > 0) {
+      final iStart = math.max(0, ((t0 - startTime) * invStep).ceil());
+      final iEnd = math.min(
+        steps - 1,
+        ((t0 + kernel.maxTau - startTime) * invStep).floor(),
+      );
 
-    for (var i = iStart; i <= iEnd; i++) {
-      final tau = startTime + i * stepSize - t0;
-      if (tau >= 0) {
-        totalMg[i] += kernel.evalAmount(tau, doseAmt);
+      for (var i = iStart; i <= iEnd; i++) {
+        final tau = startTime + i * stepSize - t0;
+        if (tau >= 0) {
+          totalMg[i] += kernel.evalAmount(tau, doseAmt);
+        }
+      }
+    }
+
+    final metKernel = getMetaboliteKernel(item.drug, route);
+    if (metKernel != null && metKernel.maxTau > 0 && doseAmt > 0) {
+      metEquivMg ??= Float64List(steps);
+      activeMetName ??= item.drug.activeMetabolite?.name;
+      final iStart = math.max(0, ((t0 - startTime) * invStep).ceil());
+      final iEnd = math.min(
+        steps - 1,
+        ((t0 + metKernel.maxTau - startTime) * invStep).floor(),
+      );
+      for (var i = iStart; i <= iEnd; i++) {
+        final tau = startTime + i * stepSize - t0;
+        if (tau >= 0) {
+          final mVal = metKernel.evalAmount(tau, doseAmt);
+          metEquivMg[i] += mVal;
+          totalMg[i] += mVal;
+        }
       }
     }
   }
@@ -381,6 +440,9 @@ SimulationOutput? _simulateGroup({
     steps,
     (i) => totalMg[i] * scale,
   );
+  final metaboliteConcentrations = metEquivMg == null
+      ? null
+      : List<double>.generate(steps, (i) => metEquivMg![i] * scale);
 
   return SimulationOutput(
     timeH: timeH,
@@ -390,6 +452,8 @@ SimulationOutput? _simulateGroup({
     groupId: groupId,
     displayUnit: displayUnit,
     molecularWeight: molecularWeight,
+    metaboliteConcentrations: metaboliteConcentrations,
+    activeMetaboliteName: activeMetName,
   );
 }
 
@@ -401,6 +465,7 @@ _buildDoseKernel(
   DoseExtras? extras,
   double wearH,
   double alloFactor,
+  double weightKg,
 ) {
   if (route == 'patchremove' ||
       drug.trackedOnly ||
@@ -603,23 +668,29 @@ _buildDoseKernel(
 
   if (drug.modelType == ModelType.biExponential) {
     final hl = mergedParams['half_life'] ?? 0.0;
+    final alpha = (mergedParams['alpha'] ?? 0.25) * alloFactor;
     final beta =
-        mergedParams['beta'] ?? (hl > 0 ? math.ln2 / hl : math.ln2 / 43.9);
+        (mergedParams['beta'] ?? (hl > 0 ? math.ln2 / hl : math.ln2 / 43.9)) *
+        alloFactor;
     final minRate = math.min(
-      math.min(mergedParams['ka'] ?? 0.5, mergedParams['alpha'] ?? 0.25),
+      math.min(mergedParams['ka'] ?? 0.5, alpha),
       beta,
     );
     return (
-      evalAmount: (tau, doseMg) =>
-          biExponentialAmount(tau, doseMg, mergedParams, molarFactor),
+      evalAmount: (tau, doseMg) => biExponentialAmount(
+        tau,
+        doseMg,
+        mergedParams,
+        molarFactor,
+        weightKg: weightKg,
+        alloFactor: alloFactor,
+      ),
       maxTau: horizonFromRate(minRate, 24.0 * 7),
     );
   }
 
   if (drug.modelType == ModelType.twoCompartment) {
-    final model = createTwoCompartment(
-      _withAllometricKe(mergedParams, alloFactor),
-    );
+    final model = createTwoCompartment(mergedParams, alloFactor: alloFactor);
     final minRate = math.min(
       math.min(
         model.ka > 0 ? model.ka : double.infinity,
@@ -645,6 +716,97 @@ _buildDoseKernel(
     evalAmount: (tau, doseMg) =>
         oneCompartmentAmount(tau, doseMg * molarFactor, model),
     maxTau: horizonFromRate(minRate, 24.0 * 7),
+  );
+}
+
+({double Function(double tau, double doseMg) evalAmount, double maxTau})?
+_buildActiveMetaboliteKernel({
+  required DrugRecord drug,
+  required String route,
+  required double molarFactor,
+  required double alloFactor,
+  required double parentVdPerKg,
+  required String displayUnit,
+  required double parentMolecularWeight,
+}) {
+  final met = drug.activeMetabolite;
+  if (met == null ||
+      route == 'patchremove' ||
+      drug.trackedOnly ||
+      drug.modelType == ModelType.trackedOnly) {
+    return null;
+  }
+
+  final routeOverride = drug.routeParams?[route];
+  final mergedParams = routeOverride != null
+      ? {...drug.parameters, ...routeOverride}
+      : drug.parameters;
+
+  final isIvBolus = route == 'intravenous' || mergedParams['iv_bolus'] == 1;
+  final parentF = (mergedParams['bioavailability'] ?? 1.0) * molarFactor;
+  final rawKa = mergedParams['ka'];
+  final ka = isIvBolus ? 0.0 : ((rawKa != null && rawKa > 0) ? rawKa : 1.0);
+
+  final parentHl = mergedParams['half_life'] ?? 0.0;
+  final parentKeBase = parentHl > 0
+      ? math.ln2 / parentHl
+      : (mergedParams['k_clear'] ??
+            mergedParams['k10'] ??
+            mergedParams['beta'] ??
+            0.1);
+  final kForm =
+      ((met.kForm != null && met.kForm! > 0) ? met.kForm! : parentKeBase) *
+      alloFactor;
+  final kElimMet = (math.ln2 / met.halfLife) * alloFactor;
+
+  final metMw =
+      (met.molecularWeight != null && met.molecularWeight! > 0)
+          ? met.molecularWeight!
+          : parentMolecularWeight;
+  final mwRatio = (metMw > 0 && parentMolecularWeight > 0)
+      ? (metMw / parentMolecularWeight)
+      : 1.0;
+
+  final parentUnitFactor = mgPerMlToUnitFactor(
+    displayUnit,
+    parentMolecularWeight,
+  );
+  final metUnitFactor = mgPerMlToUnitFactor(displayUnit, metMw);
+  final unitRatio = parentUnitFactor > 0
+      ? (metUnitFactor / parentUnitFactor)
+      : 1.0;
+
+  // Convert metabolite mass amount (mg in Vd_met) into potency-weighted
+  // parent-equivalent amount in parent Vd basis so total active moiety sums
+  // cleanly in parent displayUnit (exact for both mass and molar units).
+  final equivScale =
+      (parentVdPerKg / met.volumeOfDistribution) * unitRatio * met.potencyRatio;
+
+  final rates = <double>[
+    if (!isIvBolus && ka > 0) ka,
+    kForm,
+    kElimMet,
+  ];
+  final minRate = rates.reduce(math.min);
+  final maxTau = (!minRate.isFinite || minRate <= 0)
+      ? 24.0 * 60.0
+      : math.max(24.0 * 7.0, math.min(24.0 * 240.0, 16.0 / minRate));
+
+  return (
+    evalAmount: (tau, doseMg) =>
+        activeMetaboliteAmount(
+          tau: tau,
+          doseMg: doseMg,
+          parentF: parentF,
+          ka: ka,
+          kForm: kForm,
+          kElimMet: kElimMet,
+          formationFrac: met.formationFrac,
+          molarMassRatio: mwRatio,
+          isIvBolus: isIvBolus,
+        ) *
+        equivScale,
+    maxTau: maxTau,
   );
 }
 

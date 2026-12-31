@@ -304,6 +304,171 @@ class DosageTiers {
   };
 }
 
+/// Active metabolite cascade specification (spec §30.11) describing a first-order
+/// parent -> active metabolite transformation evaluated via [stable3StepAmount].
+class ActiveMetaboliteSpec {
+  const ActiveMetaboliteSpec({
+    required this.name,
+    this.zhName,
+    required this.formationFrac,
+    required this.halfLife,
+    required this.volumeOfDistribution,
+    this.molecularWeight,
+    this.kForm,
+    this.potencyRatio = 1.0,
+    this.ddiClass,
+  });
+
+  final String name;
+  final String? zhName;
+
+  /// Fraction of absorbed parent converted to this active metabolite in `(0, 1]`.
+  final double formationFrac;
+
+  /// Metabolite elimination half-life in hours (`> 0`).
+  final double halfLife;
+
+  /// Metabolite apparent volume of distribution in L/kg (`> 0`).
+  final double volumeOfDistribution;
+
+  /// Optional metabolite molecular weight in g/mol (`> 0`).
+  final double? molecularWeight;
+
+  /// Optional formation rate constant (h^-1, `> 0`); defaults to parent `k_e`.
+  final double? kForm;
+
+  /// Relative pharmacodynamic potency weight versus parent (`> 0`, default `1.0`).
+  final double potencyRatio;
+
+  /// Optional independent DDI class ID for the metabolite.
+  final String? ddiClass;
+
+  static ActiveMetaboliteSpec? parse(
+    dynamic raw, {
+    required String drugId,
+    required bool strict,
+  }) {
+    if (raw == null) return null;
+    if (raw is! Map) {
+      if (strict) {
+        throw FormatException(
+          'DrugRecord("$drugId") "active_metabolite" must be a JSON object',
+        );
+      }
+      return null;
+    }
+
+    double? parsePositiveNum(String field, {bool required = false}) {
+      if (!raw.containsKey(field) || raw[field] == null) {
+        if (required && strict) {
+          throw FormatException(
+            'DrugRecord("$drugId") active_metabolite missing required "$field"',
+          );
+        }
+        return null;
+      }
+      final val = raw[field];
+      if (val is! num || !val.toDouble().isFinite || val.toDouble() <= 0) {
+        if (strict) {
+          throw FormatException(
+            'DrugRecord("$drugId") active_metabolite "$field" must be a finite positive number (got $val)',
+          );
+        }
+        return double.nan;
+      }
+      return val.toDouble();
+    }
+
+    final rawName = raw['name'];
+    final name = rawName is String ? rawName.trim() : '';
+    if (name.isEmpty) {
+      if (strict) {
+        throw FormatException(
+          'DrugRecord("$drugId") active_metabolite missing required non-empty "name"',
+        );
+      }
+      return null;
+    }
+
+    final formFrac = parsePositiveNum('formation_frac', required: true);
+    if (formFrac == null || formFrac.isNaN || formFrac > 1.0) {
+      if (strict) {
+        throw FormatException(
+          'DrugRecord("$drugId") active_metabolite "formation_frac" must be in (0, 1] (got ${raw['formation_frac']})',
+        );
+      }
+      return null;
+    }
+
+    final halfLife = parsePositiveNum('half_life', required: true);
+    if (halfLife == null || halfLife.isNaN) return null;
+
+    final vd = parsePositiveNum('volume_of_distribution', required: true);
+    if (vd == null || vd.isNaN) return null;
+
+    final mw = parsePositiveNum('molecular_weight');
+    if (mw != null && mw.isNaN) return null;
+
+    final kForm = parsePositiveNum('k_form');
+    if (kForm != null && kForm.isNaN) return null;
+
+    final potency = parsePositiveNum('potency_ratio');
+    if (potency != null && potency.isNaN) return null;
+
+    String? zhName;
+    if (raw.containsKey('zh_name') && raw['zh_name'] != null) {
+      if (raw['zh_name'] is! String) {
+        if (strict) {
+          throw FormatException(
+            'DrugRecord("$drugId") active_metabolite "zh_name" must be a string',
+          );
+        }
+        return null;
+      }
+      final trimmed = (raw['zh_name'] as String).trim();
+      if (trimmed.isNotEmpty) zhName = trimmed;
+    }
+
+    String? ddiClass;
+    if (raw.containsKey('ddi_class') && raw['ddi_class'] != null) {
+      if (raw['ddi_class'] is! String ||
+          (raw['ddi_class'] as String).trim().isEmpty) {
+        if (strict) {
+          throw FormatException(
+            'DrugRecord("$drugId") active_metabolite "ddi_class" must be a non-empty string',
+          );
+        }
+        return null;
+      }
+      ddiClass = (raw['ddi_class'] as String).trim();
+    }
+
+    return ActiveMetaboliteSpec(
+      name: name,
+      zhName: zhName,
+      formationFrac: formFrac,
+      halfLife: halfLife,
+      volumeOfDistribution: vd,
+      molecularWeight: mw,
+      kForm: kForm,
+      potencyRatio: potency ?? 1.0,
+      ddiClass: ddiClass,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'name': name,
+    if (zhName != null && zhName!.isNotEmpty) 'zh_name': zhName,
+    'formation_frac': formationFrac,
+    'half_life': halfLife,
+    'volume_of_distribution': volumeOfDistribution,
+    'molecular_weight': ?molecularWeight,
+    'k_form': ?kForm,
+    if (potencyRatio != 1.0) 'potency_ratio': potencyRatio,
+    if (ddiClass != null && ddiClass!.isNotEmpty) 'ddi_class': ddiClass,
+  };
+}
+
 class DrugRecord {
   const DrugRecord({
     required this.drugId,
@@ -331,6 +496,7 @@ class DrugRecord {
     this.durationPhases,
     this.dosageTiers,
     this.routeDosageTiers,
+    this.activeMetabolite,
     required this.source,
   });
 
@@ -359,6 +525,7 @@ class DrugRecord {
   final Map<String, DurationPhase>? durationPhases;
   final DosageTiers? dosageTiers;
   final Map<String, DosageTiers>? routeDosageTiers;
+  final ActiveMetaboliteSpec? activeMetabolite;
   final DrugSource source;
 
   static DrugSource inferSource(String id) {
@@ -563,6 +730,11 @@ class DrugRecord {
       durationPhases: durationPhases,
       dosageTiers: dosageTiers,
       routeDosageTiers: routeDosageTiers,
+      activeMetabolite: ActiveMetaboliteSpec.parse(
+        raw['active_metabolite'],
+        drugId: drugId,
+        strict: strict,
+      ),
       source:
           (raw['source'] == 'general' ||
               raw['source'] == 'hrt' ||
@@ -603,6 +775,8 @@ class DrugRecord {
         if (routeDosageTiers != null && routeDosageTiers!.isNotEmpty)
           'routes': routeDosageTiers!.map((k, v) => MapEntry(k, v.toJson())),
       },
+    if (activeMetabolite != null)
+      'active_metabolite': activeMetabolite!.toJson(),
   };
 }
 
@@ -667,6 +841,8 @@ class SimulationOutput {
     required this.groupId,
     required this.displayUnit,
     required this.molecularWeight,
+    this.metaboliteConcentrations,
+    this.activeMetaboliteName,
   });
 
   final List<double> timeH;
@@ -676,6 +852,14 @@ class SimulationOutput {
   final String groupId;
   final String displayUnit;
   final double molecularWeight;
+
+  /// Optional potency-weighted active metabolite concentration trajectory
+  /// aligned with [timeH] (already included in total active-moiety
+  /// [concentrations] when present).
+  final List<double>? metaboliteConcentrations;
+
+  /// Name of the active metabolite contributing to [metaboliteConcentrations].
+  final String? activeMetaboliteName;
 }
 
 class CalibrationBand {
