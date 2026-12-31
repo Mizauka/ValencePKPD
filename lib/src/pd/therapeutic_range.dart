@@ -5,6 +5,7 @@ import '../units.dart';
 /// merging (while keeping individual molecule KPI cards separate).
 enum PdTargetGroup {
   sert('sert'),
+  net('net'),
   d2('d2'),
   moodStabilizer('mood_stabilizer'),
   gabaBzd('gaba_bzd'),
@@ -22,6 +23,7 @@ enum PdTargetGroup {
 /// target-level curve on the Effect Chart when 2+ distinct molecules are active.
 bool isMergeableTargetGroup(PdTargetGroup group) => switch (group) {
   PdTargetGroup.sert ||
+  PdTargetGroup.net ||
   PdTargetGroup.d2 ||
   PdTargetGroup.gabaBzd ||
   PdTargetGroup.nmda ||
@@ -35,6 +37,7 @@ bool isMergeableTargetGroup(PdTargetGroup group) => switch (group) {
 String targetGroupDisplayName(PdTargetGroup group, {bool isZh = false}) =>
     switch (group) {
       PdTargetGroup.sert => '5-HT / SERT',
+      PdTargetGroup.net => 'NE / NET',
       PdTargetGroup.d2 => isZh ? 'D2 受体' : 'D2 Receptor',
       PdTargetGroup.moodStabilizer => isZh ? '心境稳定' : 'Mood Stabilizer',
       PdTargetGroup.gabaBzd => 'GABA / BZD',
@@ -48,9 +51,9 @@ String targetGroupDisplayName(PdTargetGroup group, {bool isZh = false}) =>
 /// PET-calibrated receptor/transporter occupancy parameters for
 /// [PdMode.occupancy] medications (`Occ(t) = C(t) / (C(t) + IC50)`).
 ///
-/// For dual-action SNRIs and TCAs, [secondaryIc50] captures NET (norepinephrine
-/// transporter) occupancy so dose-dependent NE activation (e.g. Venlafaxine
-/// >= 150 mg/day or Duloxetine 60 mg/day) is surfaced alongside merged SERT.
+/// For dual-action SNRIs and TCAs, [secondaryIc50] captures secondary
+/// transporter occupancy (e.g. NET for SNRIs, or SERT for NET-primary TCAs
+/// such as nortriptyline).
 class TargetOccupancyProfile {
   const TargetOccupancyProfile({
     required this.targetGroup,
@@ -60,32 +63,37 @@ class TargetOccupancyProfile {
     this.windowLow = kSertTherapeuticLow,
     this.windowHigh = kSertTherapeuticHigh,
     this.secondaryThreshold = kNetActivationThreshold,
+    this.isPartialAgonist = false,
   });
 
   final PdTargetGroup targetGroup;
 
-  /// Primary target plasma `IC50` in [unit] (e.g. SERT `IC50` or D2 `IC50`).
+  /// Primary target plasma `IC50` in [unit] (e.g. SERT `IC50`, NET `IC50`, or D2 `IC50`).
   final double primaryIc50;
 
-  /// Optional secondary target plasma `IC50` in [unit] (NET `IC50` for SNRIs/TCAs).
+  /// Optional secondary target plasma `IC50` in [unit] (e.g. NET for SNRIs, SERT for nortriptyline).
   final double? secondaryIc50;
 
   /// Native plasma concentration unit for [primaryIc50] and [secondaryIc50].
   final String unit;
 
-  /// Lower edge of the clinical occupancy therapeutic window (`0.70` for SERT, `0.60` for D2).
+  /// Lower edge of the clinical occupancy therapeutic window.
   final double windowLow;
 
-  /// Upper edge of the clinical occupancy therapeutic window (`0.85` for SERT, `0.80` for D2).
+  /// Upper edge of the clinical occupancy therapeutic window.
   final double windowHigh;
 
-  /// Secondary occupancy threshold (`0.25`) above which card pills activate (`NE xx%`).
+  /// Secondary occupancy threshold (`0.25`) above which card pills activate.
   final double secondaryThreshold;
+
+  /// True for D2 partial agonists (aripiprazole, brexpiprazole) whose clinical
+  /// PET occupancy window is `80%–95%` without full-antagonist EPS risk.
+  final bool isPartialAgonist;
 }
 
 /// Clinical steady-state plasma therapeutic window (AGNP TDM consensus
-/// guidelines) used as a clinical reference and fallback occupancy calibration
-/// for [PdMode.occupancy] medications.
+/// guidelines) used as a clinical reference and linear plasma normalization
+/// scale for narrow-therapeutic-window mood stabilizers and non-SERT agents.
 class TherapeuticRange {
   const TherapeuticRange({
     required this.lowMax,
@@ -108,9 +116,22 @@ enum TherapeuticZoneStatus { below, inRange, above }
 const double kSertTherapeuticLow = 0.70;
 const double kSertTherapeuticHigh = 0.85;
 
-/// Clinical PET D2 occupancy therapeutic window for antipsychotics: `60% – 80%`.
+/// Clinical PET NET occupancy therapeutic window for NET-primary TCAs: `50% – 80%`.
+const double kNetTherapeuticLow = 0.50;
+const double kNetTherapeuticHigh = 0.80;
+
+/// Clinical PET D2 occupancy therapeutic window for D2 antagonist antipsychotics: `60% – 80%`.
 const double kD2TherapeuticLow = 0.60;
 const double kD2TherapeuticHigh = 0.80;
+
+/// Clinical PET D2 occupancy therapeutic window for D2 partial agonists
+/// (aripiprazole, brexpiprazole): `80% – 95%`.
+const double kD2PartialAgonistTherapeuticLow = 0.80;
+const double kD2PartialAgonistTherapeuticHigh = 0.95;
+
+/// Clinical PET D2 occupancy therapeutic window for clozapine: `30% – 65%`.
+const double kClozapineD2TherapeuticLow = 0.30;
+const double kClozapineD2TherapeuticHigh = 0.65;
 
 /// Default occupancy therapeutic window aliases.
 const double kMaintenanceTherapeuticLow = kSertTherapeuticLow;
@@ -119,7 +140,7 @@ const double kMaintenanceTherapeuticHigh = kSertTherapeuticHigh;
 /// High-sedation / overdose caution line (`85%`) for `GABA / BZD` curves.
 const double kBzdCautionLevel = 0.85;
 
-/// Threshold (`25%`) for lighting up the SNRI `NE xx%` pill on molecule cards.
+/// Threshold (`25%`) for lighting up the secondary occupancy pill on molecule cards.
 const double kNetActivationThreshold = 0.25;
 
 /// Evaluates where a normalized occupancy (`0.0 .. 1.0`) sits relative to its
@@ -245,8 +266,19 @@ const Set<String> _kSertDrugIds = {
   'journal_clomipramine',
   'journal_amitriptyline',
   'journal_imipramine',
-  'journal_nortriptyline',
   'journal_trimipramine',
+};
+
+const Set<String> _kNetPrimaryDrugIds = {
+  'journal_nortriptyline',
+  'journal_desipramine',
+};
+
+const Set<String> _kNonSertAtypicalAntidepressantIds = {
+  'journal_mirtazapine',
+  'journal_bupropion',
+  'journal_agomelatine',
+  'journal_buspirone',
 };
 
 const Set<String> _kMoodStabilizerIds = {
@@ -283,7 +315,7 @@ const Set<String> _kBzdDrugIds = {
 /// Resolves the canonical 3-mode PD behavior of [drug]:
 /// - [PdMode.pkOnly]: HRT / endocrine molecules (PK chart only).
 /// - [PdMode.occupancy]: SSRIs, SNRIs, TCAs, maintenance antipsychotics, mood
-///   stabilizers (receptor occupancy + therapeutic window, no acute tolerance).
+///   stabilizers (receptor occupancy or linear plasma therapeutic window, no acute tolerance).
 /// - [PdMode.acuteTolerance]: BZDs, dissociatives, stimulants, opioids,
 ///   psychedelics, caffeine (Hill effect + shared dynamic `EC50/R(t)` shift).
 PdMode resolvePdMode(DrugRecord? drug) {
@@ -339,6 +371,16 @@ PdTargetGroup resolvePdTargetGroup(DrugRecord? drug) {
     if (_kCuratedOccupancyProfiles.containsKey(drug.drugId)) {
       return _kCuratedOccupancyProfiles[drug.drugId]!.targetGroup;
     }
+    if (_kNonSertAtypicalAntidepressantIds.contains(drug.drugId) ||
+        nameLow.contains('mirtazapine') ||
+        nameLow.contains('bupropion')) {
+      return PdTargetGroup.individual;
+    }
+    if (_kNetPrimaryDrugIds.contains(drug.drugId) ||
+        nameLow.contains('nortriptyline') ||
+        nameLow.contains('desipramine')) {
+      return PdTargetGroup.net;
+    }
     if (_kSertDrugIds.contains(drug.drugId) ||
         ddi == 'ssri' ||
         ddi == 'snri' ||
@@ -356,6 +398,7 @@ PdTargetGroup resolvePdTargetGroup(DrugRecord? drug) {
     }
     if (cat == 'antipsychotic' ||
         nameLow.contains('aripiprazole') ||
+        nameLow.contains('brexpiprazole') ||
         nameLow.contains('olanzapine') ||
         nameLow.contains('risperidone') ||
         nameLow.contains('haloperidol') ||
@@ -478,12 +521,22 @@ const Map<String, TargetOccupancyProfile> _kCuratedOccupancyProfiles = {
     primaryIc50: 45.0,
     secondaryIc50: 150.0,
   ),
+  // Noradrenergic TCAs -> NET primary (50%–80%) + SERT secondary
   'journal_nortriptyline': TargetOccupancyProfile(
-    targetGroup: PdTargetGroup.sert,
-    primaryIc50: 140.0,
-    secondaryIc50: 45.0,
+    targetGroup: PdTargetGroup.net,
+    primaryIc50: 45.0,
+    secondaryIc50: 140.0,
+    windowLow: kNetTherapeuticLow,
+    windowHigh: kNetTherapeuticHigh,
   ),
-  // Maintenance Antipsychotics -> D2 receptor (60%–80% clinical PET window)
+  'journal_desipramine': TargetOccupancyProfile(
+    targetGroup: PdTargetGroup.net,
+    primaryIc50: 40.0,
+    secondaryIc50: 300.0,
+    windowLow: kNetTherapeuticLow,
+    windowHigh: kNetTherapeuticHigh,
+  ),
+  // Maintenance Antipsychotics -> D2 receptor
   'journal_olanzapine': TargetOccupancyProfile(
     targetGroup: PdTargetGroup.d2,
     primaryIc50: 12.0,
@@ -502,11 +555,20 @@ const Map<String, TargetOccupancyProfile> _kCuratedOccupancyProfiles = {
     windowLow: kD2TherapeuticLow,
     windowHigh: kD2TherapeuticHigh,
   ),
+  // D2 partial agonists: high affinity (IC50 ~10-12 ng/mL), 80%–95% clinical PET window
   'journal_aripiprazole': TargetOccupancyProfile(
     targetGroup: PdTargetGroup.d2,
-    primaryIc50: 50.0,
-    windowLow: kD2TherapeuticLow,
-    windowHigh: kD2TherapeuticHigh,
+    primaryIc50: 12.0,
+    windowLow: kD2PartialAgonistTherapeuticLow,
+    windowHigh: kD2PartialAgonistTherapeuticHigh,
+    isPartialAgonist: true,
+  ),
+  'journal_brexpiprazole': TargetOccupancyProfile(
+    targetGroup: PdTargetGroup.d2,
+    primaryIc50: 10.0,
+    windowLow: kD2PartialAgonistTherapeuticLow,
+    windowHigh: kD2PartialAgonistTherapeuticHigh,
+    isPartialAgonist: true,
   ),
   'journal_amisulpride': TargetOccupancyProfile(
     targetGroup: PdTargetGroup.d2,
@@ -514,11 +576,12 @@ const Map<String, TargetOccupancyProfile> _kCuratedOccupancyProfiles = {
     windowLow: kD2TherapeuticLow,
     windowHigh: kD2TherapeuticHigh,
   ),
+  // Clozapine: low D2 affinity, effective clinical PET window 30%–65%
   'journal_clozapine': TargetOccupancyProfile(
     targetGroup: PdTargetGroup.d2,
-    primaryIc50: 220.0,
-    windowLow: kD2TherapeuticLow,
-    windowHigh: kD2TherapeuticHigh,
+    primaryIc50: 380.0,
+    windowLow: kClozapineD2TherapeuticLow,
+    windowHigh: kClozapineD2TherapeuticHigh,
   ),
 };
 

@@ -334,13 +334,20 @@ PharmacologicalSnapshot buildPharmacologicalSnapshotAt({
     final drug = resolveDrug(entry.key);
     if (drug == null || !isEffectJournalDrug(drug)) continue;
     final list = entry.value;
-    final tiers = getDosageTiers(drug, list.first.route);
+    final baselineRoute = resolveTierBaselineRoute(drug, list);
+    final tiers = getDosageTiers(drug, baselineRoute);
     if (tiers == null) continue;
     final density = drug.parameters['density_g_per_ml'] ?? 1.0;
     var totalInTierUnit = 0.0;
     for (final d in list) {
+      final routeEq = resolveRouteEquivalenceFactor(
+        drug,
+        fromRoute: d.route,
+        toRoute: baselineRoute,
+        weightKg: weightKg,
+      );
       totalInTierUnit += mgToDoseUnit(
-        d.doseAmount,
+        d.doseAmount * routeEq,
         tiers.unit,
         densityGPerMl: density,
         weightKg: weightKg,

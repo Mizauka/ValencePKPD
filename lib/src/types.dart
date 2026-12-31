@@ -497,6 +497,7 @@ class DrugRecord {
     this.dosageTiers,
     this.routeDosageTiers,
     this.activeMetabolite,
+    this.ddiWashoutH,
     required this.source,
   });
 
@@ -526,6 +527,11 @@ class DrugRecord {
   final DosageTiers? dosageTiers;
   final Map<String, DosageTiers>? routeDosageTiers;
   final ActiveMetaboliteSpec? activeMetabolite;
+
+  /// Optional explicit pharmacological DDI washout window in hours (§30.10),
+  /// e.g. 336 h (14 d) for irreversible MAOIs or multi-week washout for
+  /// fluoxetine/norfluoxetine.
+  final double? ddiWashoutH;
   final DrugSource source;
 
   static DrugSource inferSource(String id) {
@@ -696,6 +702,25 @@ class DrugRecord {
       }
     }
 
+    double? ddiWashoutH;
+    if (raw.containsKey('ddi_washout_h') && raw['ddi_washout_h'] != null) {
+      final rawWashout = raw['ddi_washout_h'];
+      if (rawWashout is num) {
+        final v = rawWashout.toDouble();
+        if (v.isFinite && v > 0) {
+          ddiWashoutH = v;
+        } else if (strict) {
+          throw FormatException(
+            'DrugRecord("$drugId") has invalid ddi_washout_h: $rawWashout',
+          );
+        }
+      } else if (strict) {
+        throw FormatException(
+          'DrugRecord("$drugId") has non-numeric ddi_washout_h: $rawWashout',
+        );
+      }
+    }
+
     return DrugRecord(
       drugId: drugId,
       name: name,
@@ -735,6 +760,7 @@ class DrugRecord {
         drugId: drugId,
         strict: strict,
       ),
+      ddiWashoutH: ddiWashoutH,
       source:
           (raw['source'] == 'general' ||
               raw['source'] == 'hrt' ||
@@ -777,6 +803,7 @@ class DrugRecord {
       },
     if (activeMetabolite != null)
       'active_metabolite': activeMetabolite!.toJson(),
+    if (ddiWashoutH != null && ddiWashoutH! > 0) 'ddi_washout_h': ddiWashoutH,
   };
 }
 

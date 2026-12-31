@@ -60,6 +60,7 @@ CalibrationBand? computeCalibrationBand({
   required CalibrationModelType model,
   required SimulationOutput sim,
   required List<LabResult> labResults,
+  OUKalmanParams? ouParams,
 }) {
   if (sim.timeH.isEmpty || labResults.isEmpty) return null;
 
@@ -78,6 +79,185 @@ CalibrationBand? computeCalibrationBand({
     matchingLabs,
     sim.displayUnit,
     sim.molecularWeight,
+    ouParams: ouParams,
+  );
+}
+
+Map<String, double> _scaleClearanceParamMap(
+  Map<String, double> params,
+  double clMultiplier,
+) {
+  final out = Map<String, double>.from(params);
+  final hl = out['half_life'];
+  if (hl != null && hl > 0) {
+    out['half_life'] = hl / clMultiplier;
+  }
+  final kClear = out['k_clear'];
+  if (kClear != null && kClear > 0) {
+    out['k_clear'] = kClear * clMultiplier;
+  }
+  final k3 = out['k3'];
+  if (k3 != null && k3 > 0) {
+    out['k3'] = k3 * clMultiplier;
+  }
+  final k10 = out['k10'];
+  if (k10 != null && k10 > 0) {
+    out['k10'] = k10 * clMultiplier;
+  } else {
+    final beta = out['beta'];
+    if (beta != null && beta > 0) {
+      out['beta'] = beta * clMultiplier;
+    }
+  }
+  return out;
+}
+
+DrugRecord _scaleDrugClearance(DrugRecord drug, double clMultiplier) {
+  final scaledRouteParams = drug.routeParams == null
+      ? null
+      : {
+          for (final entry in drug.routeParams!.entries)
+            entry.key: _scaleClearanceParamMap(entry.value, clMultiplier),
+        };
+  return DrugRecord(
+    drugId: drug.drugId,
+    name: drug.name,
+    zhName: drug.zhName,
+    aliases: drug.aliases,
+    tags: drug.tags,
+    category: drug.category,
+    ddiClass: drug.ddiClass,
+    pdMode: drug.pdMode,
+    journalGroup: drug.journalGroup,
+    generalGroup: drug.generalGroup,
+    modelType: drug.modelType,
+    groupId: drug.groupId,
+    doseUnit: drug.doseUnit,
+    routes: drug.routes,
+    displayUnit: drug.displayUnit,
+    molecularWeight: drug.molecularWeight,
+    depotModel: drug.depotModel,
+    allometricWeight: drug.allometricWeight,
+    trackedOnly: drug.trackedOnly,
+    estimatedPk: drug.estimatedPk,
+    parameters: _scaleClearanceParamMap(drug.parameters, clMultiplier),
+    routeParams: scaledRouteParams,
+    durationPhases: drug.durationPhases,
+    dosageTiers: drug.dosageTiers,
+    routeDosageTiers: drug.routeDosageTiers,
+    activeMetabolite: drug.activeMetabolite,
+    ddiWashoutH: drug.ddiWashoutH,
+    source: drug.source,
+  );
+}
+
+/// Estimates individual clearance (`CL_i`) and bioavailability/volume scale
+/// (`F_i/V_i`) via Bayesian MAP against multi-point [labResults] for a single
+/// substance [groupId], returning the posterior multipliers and the resulting
+/// individual-calibrated [SimulationOutput].
+IndividualPkMapEstimate? estimateIndividualPkMap({
+  required List<DoseRecord> doses,
+  required Map<String, DrugRecord> drugsById,
+  required double weightKg,
+  required String groupId,
+  required List<LabResult> labResults,
+  IndividualPkMapParams params = kDefaultIndividualPkMapParams,
+}) {
+  if (doses.isEmpty || labResults.isEmpty || !weightKg.isFinite || weightKg <= 0) {
+    return null;
+  }
+
+  final baselineList = simulatePk(
+    doses: doses,
+    drugsById: drugsById,
+    weightKg: weightKg,
+    onlyGroupIds: {groupId},
+  );
+  if (baselineList.isEmpty) return null;
+  final baseline = baselineList.first;
+  if (baseline.timeH.isEmpty) return null;
+
+  final tMin = baseline.timeH.first;
+  final tMax = baseline.timeH.last;
+  final observations = <(double, double)>[];
+  for (final lab in labResults) {
+    if (lab.groupId.isNotEmpty) {
+      final target = lab.groupId.trim().toLowerCase();
+      if (target != baseline.drugName.toLowerCase() &&
+          target != baseline.groupId.toLowerCase()) {
+        continue;
+      }
+    }
+    if (lab.timeH < tMin || lab.timeH > tMax) continue;
+    final obs = convertConcentration(
+      lab.concValue,
+      lab.unit,
+      baseline.displayUnit,
+      baseline.molecularWeight,
+    );
+    if (!obs.isFinite || obs <= 0) continue;
+    observations.add((lab.timeH, obs));
+  }
+  if (observations.isEmpty) return null;
+
+  double? cachedClMult;
+  SimulationOutput? cachedSim;
+
+  SimulationOutput? runScaled(double clMult) {
+    if (cachedClMult != null && (cachedClMult! - clMult).abs() < 1e-12) {
+      return cachedSim;
+    }
+    final scaledDrugs = <String, DrugRecord>{
+      for (final entry in drugsById.entries)
+        entry.key: resolveDrugGroupId(entry.value) == groupId
+            ? _scaleDrugClearance(entry.value, clMult)
+            : entry.value,
+    };
+    final out = simulatePk(
+      doses: doses,
+      drugsById: scaledDrugs,
+      weightKg: weightKg,
+      onlyGroupIds: {groupId},
+    );
+    cachedClMult = clMult;
+    cachedSim = out.isEmpty ? null : out.first;
+    return cachedSim;
+  }
+
+  final fit = fitIndividualPkMap(
+    observations: observations,
+    params: params,
+    predictConc: (clMult, timeH) {
+      final sim = runScaled(clMult);
+      if (sim == null) return null;
+      return interpolateConcentration(sim.timeH, sim.concentrations, timeH);
+    },
+  );
+  if (fit == null) return null;
+
+  final bestSim = runScaled(fit.clMultiplier);
+  if (bestSim == null) return fit;
+
+  final calibratedConc = [
+    for (final c in bestSim.concentrations)
+      c > 0 && c.isFinite ? c * fit.fvMultiplier : 0.0,
+  ];
+  return IndividualPkMapEstimate(
+    clMultiplier: fit.clMultiplier,
+    fvMultiplier: fit.fvMultiplier,
+    etaCl: fit.etaCl,
+    etaFv: fit.etaFv,
+    usedObsCount: fit.usedObsCount,
+    objectiveValue: fit.objectiveValue,
+    calibratedOutput: SimulationOutput(
+      timeH: bestSim.timeH,
+      concentrations: calibratedConc,
+      drugName: bestSim.drugName,
+      zhName: bestSim.zhName,
+      groupId: bestSim.groupId,
+      displayUnit: bestSim.displayUnit,
+      molecularWeight: bestSim.molecularWeight,
+    ),
   );
 }
 
@@ -113,6 +293,253 @@ DrugRecord _resolveGroupParent(
     }
   }
   return items.first.drug;
+}
+
+const int _kMaxAdaptiveGridPoints = 3600;
+const int _kMinAdaptiveGridPoints = 400;
+const int _kRecentFullDetailEvents = 120;
+
+const List<double> _kFastRouteAnchorOffsets = [
+  -0.02,
+  0.0,
+  0.02,
+  0.06,
+  0.12,
+  0.25,
+  0.5,
+  1.0,
+  1.75,
+  3.0,
+  6.0,
+  12.0,
+];
+
+const List<double> _kStandardRouteAnchorOffsets = [
+  -0.02,
+  0.0,
+  0.15,
+  0.4,
+  0.85,
+  1.5,
+  2.5,
+  4.5,
+  8.0,
+  16.0,
+];
+
+const List<double> _kDepotInjectionAnchorOffsets = [
+  -0.02,
+  0.0,
+  0.5,
+  2.0,
+  6.0,
+  18.0,
+  48.0,
+  120.0,
+];
+
+const List<double> _kPatchApplyAnchorOffsets = [
+  -0.02,
+  0.0,
+  0.25,
+  1.0,
+  3.0,
+  8.0,
+  24.0,
+];
+
+const List<double> _kPatchRemoveAnchorOffsets = [
+  -0.05,
+  0.0,
+  0.25,
+  0.75,
+  1.5,
+  3.0,
+  6.0,
+  12.0,
+  24.0,
+];
+
+const List<double> _kAlcoholAnchorOffsets = [
+  -0.02,
+  0.0,
+  0.1,
+  0.25,
+  0.5,
+  1.0,
+  2.0,
+  4.0,
+  8.0,
+];
+
+bool _isFastPeakRoute(String route, DrugRecord drug) {
+  if (drug.depotModel && (route == 'injection' || route == 'sc' || route == 'im')) {
+    return false;
+  }
+  switch (route) {
+    case 'iv':
+    case 'intravenous':
+    case 'sublingual':
+    case 'buccal':
+    case 'insufflated':
+    case 'snorted':
+    case 'inhaled':
+    case 'smoked':
+    case 'vaped':
+    case 'rectal':
+    case 'im':
+    case 'sc':
+    case 'injection':
+      return true;
+    default:
+      return false;
+  }
+}
+
+int _lowerBound(List<double> sorted, double target) {
+  var lo = 0;
+  var hi = sorted.length;
+  while (lo < hi) {
+    final mid = (lo + hi) >> 1;
+    if (sorted[mid] < target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+int _upperBound(List<double> sorted, double target) {
+  var lo = 0;
+  var hi = sorted.length;
+  while (lo < hi) {
+    final mid = (lo + hi) >> 1;
+    if (sorted[mid] <= target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+/// Builds a strictly increasing adaptive time grid combining a sparse
+/// background lattice over `[startTime, endTime]` with dense local anchors
+/// around dosing and removal events, while staying within a bounded point
+/// budget for multi-year high-frequency timelines.
+List<double> _buildAdaptiveTimeGrid({
+  required double startTime,
+  required double endTime,
+  required double desiredMaxBgStep,
+  required List<({double timeH, List<double> offsets, double coarsePeakOffset})>
+      anchorEvents,
+}) {
+  final span = math.max(1.0, endTime - startTime);
+  final bgMax = anchorEvents.isEmpty ? 2000 : 1400;
+  final rawBg = (span / math.max(0.05, desiredMaxBgStep)).ceil() + 1;
+  final bgSteps = math.min(bgMax, math.max(_kMinAdaptiveGridPoints, rawBg));
+  final bgStep = span / (bgSteps - 1);
+
+  final points = <double>[
+    for (var i = 0; i < bgSteps; i++) startTime + i * bgStep,
+  ];
+
+  if (anchorEvents.isNotEmpty) {
+    final sortedEvents = [...anchorEvents]
+      ..sort((a, b) => a.timeH.compareTo(b.timeH));
+    final anchorBudget = math.max(0, _kMaxAdaptiveGridPoints - bgSteps);
+
+    void addClamped(double t) {
+      if (t >= startTime && t <= endTime) {
+        points.add(t);
+      }
+    }
+
+    final totalEvents = sortedEvents.length;
+    final fullDetailStart = math.max(0, totalEvents - _kRecentFullDetailEvents);
+
+    var usedBudget = 0;
+    // Always grant full-resolution local anchors to the most recent events.
+    for (var idx = fullDetailStart; idx < totalEvents; idx++) {
+      final ev = sortedEvents[idx];
+      for (final off in ev.offsets) {
+        if (usedBudget >= anchorBudget) break;
+        addClamped(ev.timeH + off);
+        usedBudget++;
+      }
+    }
+
+    // Distribute remaining anchor budget across older historical events.
+    final olderCount = fullDetailStart;
+    final remainingBudget = anchorBudget - usedBudget;
+    if (olderCount > 0 && remainingBudget > 0) {
+      final ptsPerEvent = remainingBudget >= olderCount * 2 ? 2 : 1;
+      final stride = math.max(
+        1,
+        (olderCount * ptsPerEvent / remainingBudget).ceil(),
+      );
+      for (var idx = 0; idx < olderCount; idx += stride) {
+        final ev = sortedEvents[idx];
+        addClamped(ev.timeH);
+        if (ptsPerEvent >= 2 && ev.coarsePeakOffset > 0) {
+          addClamped(ev.timeH + ev.coarsePeakOffset);
+        }
+      }
+    }
+  }
+
+  points.sort();
+  final dedupEps = math.max(1e-4, span * 1e-9);
+  final out = <double>[];
+  for (final t in points) {
+    if (out.isEmpty || (t - out.last) >= dedupEps) {
+      out.add(t);
+    }
+  }
+  if (out.isEmpty || (endTime - out.last) > 1e-9) {
+    out.add(endTime);
+  }
+  return out;
+}
+
+/// Estimates dynamic post-last-dose clearance horizon (hours) for Widmark
+/// Michaelis-Menten alcohol kinetics so heavy sessions decay all the way to 0.
+double _estimateWidmarkClearanceHorizonH(
+  List<DoseRecord> sortedDoses,
+  double weightKg,
+  Map<String, double> parameters,
+) {
+  final safeWeight = math.max(1.0, weightKg > 0 ? weightKg : 60.0);
+  final rawR = parameters['widmark_r'];
+  final widmarkR = (rawR != null && rawR > 0) ? rawR : 0.615;
+  final vdDl = widmarkR * safeWeight * 10.0;
+  final rawKa = parameters['ka'];
+  final ka = (rawKa != null && rawKa > 0) ? rawKa : 2.5;
+  final rawVmax = parameters['widmark_vmax_mg_dl_h'];
+  final vmax = (rawVmax != null && rawVmax > 0) ? rawVmax : 15.0;
+  final rawKm = parameters['widmark_km_mg_dl'];
+  final km = (rawKm != null && rawKm > 0) ? rawKm : 5.0;
+  final rawBio = parameters['bioavailability'];
+  final f = (rawBio != null && rawBio > 0) ? rawBio : 1.0;
+
+  var upperBac = 0.0;
+  var prevT = sortedDoses.first.timestamp;
+  for (final d in sortedDoses) {
+    final dt = math.max(0.0, d.timestamp - prevT);
+    // Conservative lower-bound clearance (75% of Vmax) between drinks.
+    upperBac = math.max(0.0, upperBac - 0.75 * vmax * dt);
+    upperBac += (d.doseAmount * f) / vdDl;
+    prevT = d.timestamp;
+  }
+
+  // Exact Michaelis-Menten clearance time from upperBac down to 0.05 mg/dL.
+  final mmClearH = upperBac > 0.05
+      ? (upperBac + km * math.log(math.max(1.0, upperBac / 0.05))) / vmax
+      : 0.0;
+  final absorptionTailH = 8.0 / ka;
+  final dynamicTail = mmClearH + absorptionTailH + 6.0;
+  return dynamicTail.clamp(36.0, 24.0 * 14.0);
 }
 
 SimulationOutput? _simulateGroup({
@@ -151,24 +578,33 @@ SimulationOutput? _simulateGroup({
       : activeItems.first.drug.molecularWeight;
 
   if (parent.modelType == ModelType.widmarkBac) {
-    var minT = double.infinity;
-    var maxT = double.negativeInfinity;
     final widmarkDoses = <DoseRecord>[];
     for (final item in activeItems) {
       if (item.dose.doseAmount <= 0) continue;
       widmarkDoses.add(item.dose);
-      if (item.dose.timestamp < minT) minT = item.dose.timestamp;
-      if (item.dose.timestamp > maxT) maxT = item.dose.timestamp;
     }
     if (widmarkDoses.isEmpty) return null;
-    final startTime = minT - 6.0;
-    final endTime = maxT + 36.0;
-    final span = math.max(1.0, endTime - startTime);
-    final steps = math.min(3000, math.max(400, (span / 0.25).ceil()));
-    final stepSize = span / (steps - 1);
-    final timeH = List<double>.generate(
-      steps,
-      (i) => startTime + i * stepSize,
+    widmarkDoses.sort((a, b) => a.timestamp.compareTo(b.timestamp));
+
+    final startTime = widmarkDoses.first.timestamp - 6.0;
+    final clearanceTailH = _estimateWidmarkClearanceHorizonH(
+      widmarkDoses,
+      weightKg,
+      parent.parameters,
+    );
+    final endTime = widmarkDoses.last.timestamp + clearanceTailH;
+    final timeH = _buildAdaptiveTimeGrid(
+      startTime: startTime,
+      endTime: endTime,
+      desiredMaxBgStep: 0.25,
+      anchorEvents: [
+        for (final d in widmarkDoses)
+          (
+            timeH: d.timestamp,
+            offsets: _kAlcoholAnchorOffsets,
+            coarsePeakOffset: 0.75,
+          ),
+      ],
     );
     final concentrations = simulateWidmarkAlcohol(
       timeH,
@@ -202,71 +638,6 @@ SimulationOutput? _simulateGroup({
       return resolveDrugGroupId(dr);
     },
   );
-
-  var anyLongActing = false;
-  var anyUltraLong = false;
-  var anyFastRoute = false;
-  var maxHalfLifeH = 0.0;
-  var minT = double.infinity;
-  var maxT = double.negativeInfinity;
-  for (final item in activeItems) {
-    final route = (item.dose.route.isEmpty ? 'oral' : item.dose.route)
-        .toLowerCase();
-    if ((item.drug.depotModel && (route == 'injection' || route == 'sc')) ||
-        route == 'patchapply' ||
-        route == 'pellet') {
-      anyLongActing = true;
-      if ((item.drug.parameters['k1_slow'] ?? 1.0) < 0.003 ||
-          route == 'pellet') {
-        anyUltraLong = true;
-      }
-    } else {
-      anyFastRoute = true;
-    }
-    final rp = item.drug.routeParams?[route];
-    final hl = rp?['half_life'] ?? item.drug.parameters['half_life'] ?? 0.0;
-    final kClear = rp?['k_clear'] ?? item.drug.parameters['k_clear'] ?? 0.0;
-    final beta = rp?['beta'] ?? item.drug.parameters['beta'] ?? 0.0;
-    final estHalfLife = hl > 0
-        ? hl
-        : (beta > 0
-              ? math.ln2 / beta
-              : (kClear > 0 ? math.ln2 / kClear : 0.0));
-    if (estHalfLife.isFinite && estHalfLife > maxHalfLifeH) {
-      maxHalfLifeH = estHalfLife;
-    }
-    final metHl = item.drug.activeMetabolite?.halfLife ?? 0.0;
-    if (metHl.isFinite && metHl > maxHalfLifeH) {
-      maxHalfLifeH = metHl;
-    }
-    final ts = item.dose.timestamp;
-    if (ts < minT) minT = ts;
-    if (ts > maxT) maxT = ts;
-  }
-
-  const padBefore = 24.0;
-  final basePadAfter = anyUltraLong
-      ? 24.0 * 30.0
-      : (anyLongActing ? 24.0 * 14.0 : 24.0 * 7.0);
-  // Ensure the simulation window extends far enough (~16 half-lives, capped at
-  // 60 days) for exponential clearance (including long-lived active
-  // metabolites) to reach effectively zero instead of truncating mid-tail.
-  final halfLifePad = maxHalfLifeH > 0
-      ? math.min(24.0 * 60.0, maxHalfLifeH * 16.0)
-      : 0.0;
-  final padAfter = math.max(basePadAfter, halfLifePad);
-  final startTime = minT - padBefore;
-  final endTime = maxT + padAfter;
-  final span = math.max(1.0, endTime - startTime);
-
-  final desiredMaxStep = anyFastRoute ? 0.5 : 2.0;
-  final rawSteps = (span / desiredMaxStep).ceil();
-  final steps = math.min(3000, math.max(400, rawSteps));
-  final stepSize = span / (steps - 1);
-  final invStep = 1.0 / stepSize;
-
-  final unitFactor = mgPerMlToUnitFactor(displayUnit, molecularWeight);
-  final scale = unitFactor / vdMl;
 
   final kernelCache =
       <
@@ -343,13 +714,70 @@ SimulationOutput? _simulateGroup({
     return built;
   }
 
-  final totalMg = Float64List(steps);
-  Float64List? metEquivMg;
-  String? activeMetName;
+  var anyLongActing = false;
+  var anyUltraLong = false;
+  var anyFastRoute = false;
+  var maxHalfLifeH = 0.0;
+  var minT = double.infinity;
+  var maxT = double.negativeInfinity;
+
+  final preparedDoses =
+      <
+        ({
+          double timestamp,
+          double doseAmt,
+          double wearH,
+          String route,
+          DrugRecord drug,
+          ({
+            double Function(double tau, double doseMg) evalAmount,
+            double maxTau,
+          })
+          kernel,
+          ({
+            double Function(double tau, double doseMg) evalAmount,
+            double maxTau,
+          })?
+          metKernel,
+        })
+      >[];
 
   for (final item in activeItems) {
     final route = (item.dose.route.isEmpty ? 'oral' : item.dose.route)
         .toLowerCase();
+    final ts = item.dose.timestamp;
+    if (ts < minT) minT = ts;
+    if (ts > maxT) maxT = ts;
+
+    if ((item.drug.depotModel && (route == 'injection' || route == 'sc')) ||
+        route == 'patchapply' ||
+        route == 'pellet') {
+      anyLongActing = true;
+      if ((item.drug.parameters['k1_slow'] ?? 1.0) < 0.003 ||
+          route == 'pellet') {
+        anyUltraLong = true;
+      }
+    } else if (route != 'patchremove') {
+      anyFastRoute = true;
+    }
+
+    final rp = item.drug.routeParams?[route];
+    final hl = rp?['half_life'] ?? item.drug.parameters['half_life'] ?? 0.0;
+    final kClear = rp?['k_clear'] ?? item.drug.parameters['k_clear'] ?? 0.0;
+    final beta = rp?['beta'] ?? item.drug.parameters['beta'] ?? 0.0;
+    final estHalfLife = hl > 0
+        ? hl
+        : (beta > 0
+              ? math.ln2 / beta
+              : (kClear > 0 ? math.ln2 / kClear : 0.0));
+    if (estHalfLife.isFinite && estHalfLife > maxHalfLifeH) {
+      maxHalfLifeH = estHalfLife;
+    }
+    final metHl = item.drug.activeMetabolite?.halfLife ?? 0.0;
+    if (metHl.isFinite && metHl > maxHalfLifeH) {
+      maxHalfLifeH = metHl;
+    }
+
     if (route == 'patchremove') continue;
 
     final doseAmt = item.dose.doseAmount;
@@ -365,7 +793,6 @@ SimulationOutput? _simulateGroup({
         (item.drug.parameters['default_rate_mg_h'] ?? 0) > 0;
     if (doseAmt <= 0 && !hasPatchRate && !hasPelletDefault) continue;
 
-    final rp = item.drug.routeParams?[route];
     final defaultRateMgH =
         rp?['default_rate_mg_h'] ??
         item.drug.parameters['default_rate_mg_h'] ??
@@ -399,35 +826,125 @@ SimulationOutput? _simulateGroup({
         : item.dose;
 
     final kernel = getKernel(item.drug, normalizedDose, wearH);
-    final t0 = item.dose.timestamp;
-    if (kernel.maxTau > 0) {
-      final iStart = math.max(0, ((t0 - startTime) * invStep).ceil());
-      final iEnd = math.min(
-        steps - 1,
-        ((t0 + kernel.maxTau - startTime) * invStep).floor(),
+    final metKernel = getMetaboliteKernel(item.drug, route);
+    if (kernel.maxTau <= 0 && (metKernel == null || metKernel.maxTau <= 0)) {
+      continue;
+    }
+
+    preparedDoses.add((
+      timestamp: ts,
+      doseAmt: doseAmt,
+      wearH: wearH,
+      route: route,
+      drug: item.drug,
+      kernel: kernel,
+      metKernel: metKernel,
+    ));
+  }
+
+  const padBefore = 24.0;
+  final basePadAfter = anyUltraLong
+      ? 24.0 * 30.0
+      : (anyLongActing ? 24.0 * 14.0 : 24.0 * 7.0);
+  // Ensure the simulation window extends far enough (~16 half-lives, capped at
+  // 60 days for elimination tail) and never truncates active patch/pellet wear.
+  final halfLifePad = maxHalfLifeH > 0
+      ? math.min(24.0 * 60.0, maxHalfLifeH * 16.0)
+      : 0.0;
+  final padAfter = math.max(basePadAfter, halfLifePad);
+
+  var endTime = maxT + padAfter;
+  for (final d in preparedDoses) {
+    if (d.wearH > 0) {
+      final wearTail = math.max(
+        d.wearH + math.max(72.0, math.min(24.0 * 30.0, halfLifePad)),
+        halfLifePad,
       );
+      final candidateEnd = d.timestamp + wearTail;
+      if (candidateEnd > endTime) {
+        endTime = candidateEnd;
+      }
+    }
+  }
+  final startTime = minT - padBefore;
+
+  final anchorEvents =
+      <({double timeH, List<double> offsets, double coarsePeakOffset})>[];
+  for (final d in preparedDoses) {
+    if (d.wearH > 0) {
+      anchorEvents.add((
+        timeH: d.timestamp,
+        offsets: _kPatchApplyAnchorOffsets,
+        coarsePeakOffset: math.min(24.0, d.wearH * 0.5),
+      ));
+      anchorEvents.add((
+        timeH: d.timestamp + d.wearH,
+        offsets: _kPatchRemoveAnchorOffsets,
+        coarsePeakOffset: 2.0,
+      ));
+    } else if (d.drug.depotModel &&
+        (d.route == 'injection' || d.route == 'sc' || d.route == 'im')) {
+      anchorEvents.add((
+        timeH: d.timestamp,
+        offsets: _kDepotInjectionAnchorOffsets,
+        coarsePeakOffset: 24.0,
+      ));
+    } else if (_isFastPeakRoute(d.route, d.drug)) {
+      anchorEvents.add((
+        timeH: d.timestamp,
+        offsets: _kFastRouteAnchorOffsets,
+        coarsePeakOffset: 0.25,
+      ));
+    } else {
+      anchorEvents.add((
+        timeH: d.timestamp,
+        offsets: _kStandardRouteAnchorOffsets,
+        coarsePeakOffset: 1.5,
+      ));
+    }
+  }
+
+  final desiredMaxBgStep = anyFastRoute ? 0.5 : 2.0;
+  final timeH = _buildAdaptiveTimeGrid(
+    startTime: startTime,
+    endTime: endTime,
+    desiredMaxBgStep: desiredMaxBgStep,
+    anchorEvents: anchorEvents,
+  );
+  final steps = timeH.length;
+
+  final unitFactor = mgPerMlToUnitFactor(displayUnit, molecularWeight);
+  final scale = unitFactor / vdMl;
+  final totalMg = Float64List(steps);
+  Float64List? metEquivMg;
+  String? activeMetName;
+
+  for (final d in preparedDoses) {
+    final t0 = d.timestamp;
+    if (d.kernel.maxTau > 0) {
+      final iStart = _lowerBound(timeH, t0);
+      final iEndExclusive = _upperBound(timeH, t0 + d.kernel.maxTau);
+      final iEnd = math.min(steps - 1, iEndExclusive - 1);
 
       for (var i = iStart; i <= iEnd; i++) {
-        final tau = startTime + i * stepSize - t0;
+        final tau = timeH[i] - t0;
         if (tau >= 0) {
-          totalMg[i] += kernel.evalAmount(tau, doseAmt);
+          totalMg[i] += d.kernel.evalAmount(tau, d.doseAmt);
         }
       }
     }
 
-    final metKernel = getMetaboliteKernel(item.drug, route);
-    if (metKernel != null && metKernel.maxTau > 0 && doseAmt > 0) {
+    final metKernel = d.metKernel;
+    if (metKernel != null && metKernel.maxTau > 0 && d.doseAmt > 0) {
       metEquivMg ??= Float64List(steps);
-      activeMetName ??= item.drug.activeMetabolite?.name;
-      final iStart = math.max(0, ((t0 - startTime) * invStep).ceil());
-      final iEnd = math.min(
-        steps - 1,
-        ((t0 + metKernel.maxTau - startTime) * invStep).floor(),
-      );
+      activeMetName ??= d.drug.activeMetabolite?.name;
+      final iStart = _lowerBound(timeH, t0);
+      final iEndExclusive = _upperBound(timeH, t0 + metKernel.maxTau);
+      final iEnd = math.min(steps - 1, iEndExclusive - 1);
       for (var i = iStart; i <= iEnd; i++) {
-        final tau = startTime + i * stepSize - t0;
+        final tau = timeH[i] - t0;
         if (tau >= 0) {
-          final mVal = metKernel.evalAmount(tau, doseAmt);
+          final mVal = metKernel.evalAmount(tau, d.doseAmt);
           metEquivMg[i] += mVal;
           totalMg[i] += mVal;
         }
@@ -435,7 +952,6 @@ SimulationOutput? _simulateGroup({
     }
   }
 
-  final timeH = List<double>.generate(steps, (i) => startTime + i * stepSize);
   final concentrations = List<double>.generate(
     steps,
     (i) => totalMg[i] * scale,
@@ -493,6 +1009,21 @@ _buildDoseKernel(
     final safeWear = wearH > 0
         ? wearH
         : (mergedParams['default_wear_h'] ?? 84.0);
+    final isPellet = route == 'pellet';
+    final explicitRouteBio = routeOverride?['bioavailability'];
+    final rawKSkin = mergedParams['k_skin'];
+    final rawSkinHl = mergedParams['skin_depot_half_life'];
+    final effectiveKSkin = (rawKSkin != null && rawKSkin.isFinite && rawKSkin >= 0)
+        ? rawKSkin
+        : ((rawSkinHl != null && rawSkinHl.isFinite && rawSkinHl > 0)
+              ? math.ln2 / rawSkinHl
+              : (isPellet ? 0.0 : kDefaultPatchKSkin));
+    final minTailRate = [
+      k3,
+      if (effectiveKSkin > 0) effectiveKSkin,
+      if (mergedParams['patch_k1'] != null && mergedParams['patch_k1']! > 0)
+        mergedParams['patch_k1']!,
+    ].reduce(math.min);
     return (
       evalAmount: (tau, doseMg) => patchOrPelletAmount(
         tau,
@@ -502,10 +1033,10 @@ _buildDoseKernel(
         safeWear,
         rateUgDay,
         k3,
+        routeBioavailability: explicitRouteBio,
+        isPellet: isPellet,
       ),
-      maxTau:
-          safeWear +
-          horizonFromRate(math.min(k3, mergedParams['patch_k1'] ?? k3), 72.0),
+      maxTau: safeWear + horizonFromRate(minTailRate, 72.0),
     );
   }
 

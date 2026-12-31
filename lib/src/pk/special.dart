@@ -150,24 +150,34 @@ List<double> simulateWidmarkAlcohol(
           ? nextDose.timestamp
           : tTo;
 
-      while (t < segTarget - 1e-12) {
-        final dt = math.min(maxSubStepH, segTarget - t);
-        final dGut1 = -ka * gutConcEq;
-        final elim1 = centralConc > 0
-            ? (vmax * centralConc) / (km + centralConc)
-            : 0.0;
-        final dCent1 = ka * gutConcEq - elim1;
+      if (gutConcEq <= 1e-12 && centralConc <= 1e-12) {
+        t = segTarget;
+      } else {
+        while (t < segTarget - 1e-12) {
+          final dt = math.min(maxSubStepH, segTarget - t);
+          final dGut1 = -ka * gutConcEq;
+          final elim1 = centralConc > 0
+              ? (vmax * centralConc) / (km + centralConc)
+              : 0.0;
+          final dCent1 = ka * gutConcEq - elim1;
 
-        final gutMid = math.max(0.0, gutConcEq + 0.5 * dt * dGut1);
-        final centMid = math.max(0.0, centralConc + 0.5 * dt * dCent1);
+          final gutMid = math.max(0.0, gutConcEq + 0.5 * dt * dGut1);
+          final centMid = math.max(0.0, centralConc + 0.5 * dt * dCent1);
 
-        final dGut2 = -ka * gutMid;
-        final elim2 = centMid > 0 ? (vmax * centMid) / (km + centMid) : 0.0;
-        final dCent2 = ka * gutMid - elim2;
+          final dGut2 = -ka * gutMid;
+          final elim2 = centMid > 0 ? (vmax * centMid) / (km + centMid) : 0.0;
+          final dCent2 = ka * gutMid - elim2;
 
-        gutConcEq = math.max(0.0, gutConcEq + dt * dGut2);
-        centralConc = math.max(0.0, centralConc + dt * dCent2);
-        t += dt;
+          gutConcEq = math.max(0.0, gutConcEq + dt * dGut2);
+          centralConc = math.max(0.0, centralConc + dt * dCent2);
+          t += dt;
+          if (gutConcEq <= 1e-12 && centralConc <= 1e-12) {
+            gutConcEq = 0.0;
+            centralConc = 0.0;
+            t = segTarget;
+            break;
+          }
+        }
       }
 
       if (nextDose != null && (t - nextDose.timestamp).abs() <= 1e-9) {
