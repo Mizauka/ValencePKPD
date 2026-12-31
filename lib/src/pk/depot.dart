@@ -294,6 +294,51 @@ Map<String, double> pairPatchRemovals(
   return wearHoursMap;
 }
 
+/// Default first-order stratum corneum / dermal depot emptying rate constant
+/// (`h^-1`, ~1 h half-life) applied to transdermal patches unless overridden by
+/// `parameters['k_skin']` or `parameters['skin_depot_half_life']`.
+const double kDefaultPatchKSkin = 0.70;
+
+double _zeroOrderWithSkinDepotAmount({
+  required double tau,
+  required double rateMgH,
+  required double wearH,
+  required double kSkin,
+  required double k3,
+}) {
+  final safeK3 = math.max(1e-6, k3);
+  if (kSkin <= 0) {
+    if (tau <= wearH) {
+      return (rateMgH / safeK3) * (1.0 - math.exp(-safeK3 * tau));
+    }
+    return (rateMgH / safeK3) *
+        (1.0 - math.exp(-safeK3 * wearH)) *
+        math.exp(-safeK3 * (tau - wearH));
+  }
+
+  double duringWear(double t) {
+    final diff = kSkin - safeK3;
+    if (diff.abs() < 1e-7) {
+      // Confluent limit kSkin -> k3: (R / k3) * (1 - (1 + k3*t) * exp(-k3*t))
+      return (rateMgH / safeK3) *
+          (1.0 - (1.0 + safeK3 * t) * math.exp(-safeK3 * t));
+    }
+    final term =
+        (kSkin * math.exp(-safeK3 * t) - safeK3 * math.exp(-kSkin * t)) / diff;
+    return math.max(0.0, (rateMgH / safeK3) * (1.0 - term));
+  }
+
+  if (tau <= wearH) {
+    return duringWear(tau);
+  }
+  final u = tau - wearH;
+  final aAtRemoval = duringWear(wearH);
+  final skinAtRemoval = (rateMgH / kSkin) * (1.0 - math.exp(-kSkin * wearH));
+  final centralDecay = aAtRemoval * math.exp(-safeK3 * u);
+  final skinRelease = stable2StepAmount(u, skinAtRemoval, 1.0, kSkin, safeK3);
+  return math.max(0.0, centralDecay + skinRelease);
+}
+
 double patchOrPelletAmount(
   double tau,
   double doseMg,
@@ -301,30 +346,66 @@ double patchOrPelletAmount(
   double molarFactor,
   double wearH,
   double releaseRateUGPerDay,
-  double k3,
-) {
+  double k3, {
+  double? routeBioavailability,
+  double? kSkinOverride,
+  bool isPellet = false,
+}) {
   if (tau < 0) return 0;
   final safeWear = wearH > 0 ? wearH : double.maxFinite;
-  final f = (parameters['bioavailability'] ?? 1.0) * molarFactor;
 
-  double rateMgH = 0;
-  if (releaseRateUGPerDay > 0) {
-    rateMgH = (releaseRateUGPerDay / 24000.0) * f;
-  } else if ((parameters['default_rate_mg_h'] ?? 0) > 0) {
-    rateMgH = parameters['default_rate_mg_h']! * f;
-  }
+  final hasNominalRate =
+      releaseRateUGPerDay > 0 || (parameters['default_rate_mg_h'] ?? 0) > 0;
 
-  if (rateMgH > 0) {
-    final safeK3 = math.max(1e-6, k3);
-    if (tau <= safeWear) {
-      return (rateMgH / safeK3) * (1.0 - math.exp(-safeK3 * tau));
+  if (hasNominalRate) {
+    // Nominal patch release rates (e.g. 50 µg/day) represent systemic delivery
+    // into circulation; never multiply by oral parameters['bioavailability']
+    // unless explicitly configured for the patch/pellet route.
+    final rateBio =
+        (routeBioavailability != null &&
+            routeBioavailability.isFinite &&
+            routeBioavailability > 0)
+        ? routeBioavailability
+        : (parameters['patch_bioavailability'] ?? 1.0);
+    final f = rateBio * molarFactor;
+    final rateMgH = releaseRateUGPerDay > 0
+        ? (releaseRateUGPerDay / 24000.0) * f
+        : parameters['default_rate_mg_h']! * f;
+
+    double kSkin;
+    if (kSkinOverride != null && kSkinOverride.isFinite) {
+      kSkin = math.max(0.0, kSkinOverride);
+    } else if (parameters['k_skin'] != null &&
+        parameters['k_skin']!.isFinite &&
+        parameters['k_skin']! >= 0) {
+      kSkin = parameters['k_skin']!;
+    } else if (parameters['skin_depot_half_life'] != null &&
+        parameters['skin_depot_half_life']!.isFinite &&
+        parameters['skin_depot_half_life']! > 0) {
+      kSkin = math.ln2 / parameters['skin_depot_half_life']!;
+    } else {
+      kSkin = isPellet ? 0.0 : kDefaultPatchKSkin;
     }
-    return (rateMgH / safeK3) *
-        (1.0 - math.exp(-safeK3 * safeWear)) *
-        math.exp(-safeK3 * (tau - safeWear));
+
+    return _zeroOrderWithSkinDepotAmount(
+      tau: tau,
+      rateMgH: rateMgH,
+      wearH: safeWear,
+      kSkin: kSkin,
+      k3: k3,
+    );
   }
 
   if (doseMg <= 0) return 0;
+  final loadedBio =
+      (routeBioavailability != null &&
+          routeBioavailability.isFinite &&
+          routeBioavailability > 0)
+      ? routeBioavailability
+      : (parameters['patch_bioavailability'] ??
+            parameters['bioavailability'] ??
+            1.0);
+  final f = loadedBio * molarFactor;
   final k1 = parameters['patch_k1'] ?? parameters['ka'] ?? 0.0075;
   if (tau <= safeWear) {
     return oneCompartmentAmount(
