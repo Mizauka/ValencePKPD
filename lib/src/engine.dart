@@ -83,7 +83,18 @@ class ValenceEngine {
 
   bool removeDrug(String drugId) => _drugs.remove(drugId) != null;
 
-  DrugRecord? getDrug(String drugId) => _drugs[drugId];
+  /// Alias-following lookup: an `alias_of` entry resolves to its canonical
+  /// record (cycle-safe, see [resolveAlias]), so dose history recorded
+  /// under a brand/salt duplicate id reads as the canonical drug.
+  DrugRecord? getDrug(String drugId) => resolveAlias(drugId, _drugs);
+
+  /// Exact lookup without alias following, for inspecting/editing the
+  /// alias entry itself.
+  DrugRecord? getDrugExact(String drugId) => _drugs[drugId];
+
+  /// Canonical id for [drugId] after following `alias_of` (unchanged when
+  /// the id is canonical or unknown).
+  String canonicalDrugId(String drugId) => resolveAliasId(drugId, _drugs);
 
   List<DrugRecord> getAllDrugs() => _drugs.values.toList();
 
@@ -91,7 +102,9 @@ class ValenceEngine {
 
   String? resolveDrugId(String drugIdOrName) {
     if (drugIdOrName.isEmpty) return null;
-    if (_drugs.containsKey(drugIdOrName)) return drugIdOrName;
+    if (_drugs.containsKey(drugIdOrName)) {
+      return resolveAliasId(drugIdOrName, _drugs);
+    }
 
     final shortCodeId =
         _kHrtShortCodeAliases[drugIdOrName.trim().toUpperCase()];
@@ -101,9 +114,11 @@ class ValenceEngine {
 
     final lower = drugIdOrName.trim().toLowerCase();
     for (final d in _drugs.values) {
-      if (d.name.toLowerCase() == lower) return d.drugId;
-      if (d.zhName != null && d.zhName!.toLowerCase() == lower) return d.drugId;
-      if (d.aliases.any((a) => a.toLowerCase() == lower)) return d.drugId;
+      if (d.name.toLowerCase() == lower ||
+          (d.zhName != null && d.zhName!.toLowerCase() == lower) ||
+          d.aliases.any((a) => a.toLowerCase() == lower)) {
+        return resolveAliasId(d.drugId, _drugs);
+      }
     }
     return null;
   }

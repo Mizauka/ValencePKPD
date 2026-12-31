@@ -397,6 +397,9 @@ class DosageTiers {
     required this.strong,
     required this.danger,
     this.maxDaily,
+    this.scope = 'single',
+    this.maxSingle,
+    this.dangerSingle,
     this.source,
     this.estimated = false,
   });
@@ -407,6 +410,10 @@ class DosageTiers {
   final double strong;
   final double danger;
   final double? maxDaily;
+  /// 'single' (per-dose tiers) or 'daily' (tiers are daily totals).
+  final String scope;
+  final double? maxSingle;
+  final double? dangerSingle;
   final String? source;
   final bool estimated;
 
@@ -435,6 +442,8 @@ class DosageTiers {
     final rawUnit = json['unit']?.toString().trim() ?? '';
     final maxDaily = (json['max_daily'] as num?)?.toDouble();
     final rawSource = json['source']?.toString().trim();
+    final maxSingle = (json['max_single'] as num?)?.toDouble();
+    final dangerSingle = (json['danger_single'] as num?)?.toDouble();
     return DosageTiers(
       unit: rawUnit.isNotEmpty ? rawUnit : fallbackUnit,
       light: light,
@@ -444,6 +453,14 @@ class DosageTiers {
       maxDaily: (maxDaily != null && maxDaily.isFinite && maxDaily > 0)
           ? maxDaily
           : null,
+      scope: json['scope'] == 'daily' ? 'daily' : 'single',
+      maxSingle: (maxSingle != null && maxSingle.isFinite && maxSingle > 0)
+          ? maxSingle
+          : null,
+      dangerSingle:
+          (dangerSingle != null && dangerSingle.isFinite && dangerSingle > 0)
+              ? dangerSingle
+              : null,
       source: (rawSource != null && rawSource.isNotEmpty) ? rawSource : null,
       estimated: json['estimated'] == true,
     );
@@ -456,6 +473,9 @@ class DosageTiers {
     'strong': strong,
     'danger': danger,
     if (maxDaily != null) 'max_daily': maxDaily,
+    if (scope != 'single') 'scope': scope,
+    if (maxSingle != null) 'max_single': maxSingle,
+    if (dangerSingle != null) 'danger_single': dangerSingle,
     if (source != null && source!.isNotEmpty) 'source': source,
     if (estimated) 'estimated': true,
   };
@@ -631,6 +651,8 @@ class DrugRecord {
     this.tags = const [],
     this.category,
     this.ddiClass,
+    this.secondaryDdiClasses = const [],
+    this.aliasOf,
     this.pdMode,
     this.journalGroup,
     this.generalGroup,
@@ -645,11 +667,15 @@ class DrugRecord {
     this.allometricWeight = false,
     this.trackedOnly = false,
     this.estimatedPk = false,
+    this.halfLifeApparent = false,
+    this.routeHalfLifeApparent = const {},
     required this.parameters,
     this.routeParams,
     this.durationPhases,
     this.dosageTiers,
     this.routeDosageTiers,
+    this.tiersNotApplicable,
+    this.tiersStatus,
     this.activeMetabolite,
     this.ddiWashoutH,
     this.vdScalingMode,
@@ -664,6 +690,18 @@ class DrugRecord {
   final List<String> tags;
   final String? category;
   final String? ddiClass;
+
+  /// Additional DDI class ids (`secondary_ddi_classes`) evaluated alongside
+  /// the primary [ddiClass], e.g. an antiretroviral whose primary class is
+  /// its therapeutic group but which also induces CYP enzymes. Deduplicated,
+  /// order-preserving, and never containing [ddiClass] itself.
+  final List<String> secondaryDdiClasses;
+
+  /// Canonical drug id this entry duplicates (`alias_of`), e.g. a brand-name
+  /// entry pointing at the generic. The entry is retained in the dataset so
+  /// historical dose records keep resolving; lookups follow the chain via
+  /// [resolveAlias]. Null for canonical entries.
+  final String? aliasOf;
   final PdMode? pdMode;
   final JournalGroup? journalGroup;
   final String? generalGroup;
@@ -682,12 +720,54 @@ class DrugRecord {
   final bool allometricWeight;
   final bool trackedOnly;
   final bool estimatedPk;
+
+  /// True when `parameters.half_life` is an *apparent* (flip-flop /
+  /// release-limited) terminal half-life — e.g. a long-acting depot
+  /// antipsychotic whose terminal slope reflects slow release from the
+  /// injection site, not systemic elimination. The value may drive the
+  /// depot/release curve and persistence windows, but must never be treated
+  /// as systemic `ke = ln2 / half_life` for clearance (CL) calibration:
+  /// MAP clearance scaling and allometric ke scaling skip it (see
+  /// `SimulationOutput.halfLifeApparent`).
+  final bool halfLifeApparent;
+
+  /// Per-route apparent flags from `route_params.<route>.half_life_apparent`
+  /// (route keys lowercased), e.g. fentanyl transdermal or progesterone
+  /// rectal. Only routes that explicitly carry the flag appear here.
+  final Map<String, bool> routeHalfLifeApparent;
   final Map<String, double> parameters;
   final Map<String, Map<String, double>>? routeParams;
   final Map<String, DurationPhase>? durationPhases;
   final DosageTiers? dosageTiers;
   final Map<String, DosageTiers>? routeDosageTiers;
+
+  /// Dataset `tiers_not_applicable` reason key (open vocabulary, preserved
+  /// verbatim) declaring that dosage tiers do not apply to this entry,
+  /// e.g. `inhaled_mac`, `topical_local`, `metabolite_no_dosing`.
+  final String? tiersNotApplicable;
+
+  /// Dataset `tiers_status` value preserved verbatim; the known value
+  /// `no_verifiable_data` declares that no verifiable tier data exists.
+  final String? tiersStatus;
+
   final ActiveMetaboliteSpec? activeMetabolite;
+
+  /// Why this entry has no dosage tiers, or null when tiers apply (or the
+  /// dataset simply states none). Explicit [dosageTiers] /
+  /// [routeDosageTiers] always win: when either is present this is null,
+  /// so a stale marker can never hide real tier data.
+  String? get tiersUnavailableReason {
+    if (dosageTiers != null ||
+        (routeDosageTiers != null && routeDosageTiers!.isNotEmpty)) {
+      return null;
+    }
+    final na = tiersNotApplicable?.trim();
+    if (na != null && na.isNotEmpty) return na;
+    if (tiersStatus?.trim() == 'no_verifiable_data') {
+      return 'no_verifiable_data';
+    }
+    return null;
+  }
 
   /// Optional explicit pharmacological DDI washout window in hours (§30.10),
   /// e.g. 336 h (14 d) for irreversible MAOIs or multi-week washout for
@@ -701,6 +781,26 @@ class DrugRecord {
   /// derive adipose tissue partitioning when body composition is active (§30.12).
   final double? logP;
   final DrugSource source;
+
+  /// Whether the half-life in effect for [route] is apparent.
+  ///
+  /// An explicit per-route flag wins. A route that overrides `half_life`
+  /// without the flag states its own (systemic) value and does not inherit
+  /// the drug-level flag; a route with no `half_life` override inherits
+  /// [halfLifeApparent] because it uses the drug-level value.
+  bool isHalfLifeApparentForRoute(String? route) {
+    final r = (route ?? '').trim().toLowerCase();
+    if (r.isNotEmpty) {
+      final explicit = routeHalfLifeApparent[r];
+      if (explicit != null) return explicit;
+      if (routeParams?[r]?.containsKey('half_life') ?? false) return false;
+    }
+    return halfLifeApparent;
+  }
+
+  /// True when any stated half-life (drug-level or per-route) is apparent.
+  bool get hasApparentHalfLife =>
+      halfLifeApparent || routeHalfLifeApparent.values.any((v) => v);
 
   static DrugSource inferSource(String id) {
     if (id.startsWith('hrt_')) return DrugSource.hrt;
@@ -764,7 +864,18 @@ class DrugRecord {
           }).toList()
         : [RouteInfo(route: 'oral', unit: doseUnit)];
 
+    var halfLifeApparent = false;
     final rawParams = raw['parameters'];
+    if (rawParams is Map && rawParams.containsKey('half_life_apparent')) {
+      final flag = rawParams['half_life_apparent'];
+      if (flag is bool) {
+        halfLifeApparent = flag;
+      } else if (strict) {
+        throw FormatException(
+          'DrugRecord("$drugId") parameters "half_life_apparent" must be a bool (got $flag)',
+        );
+      }
+    }
     final params = <String, double>{};
     if (rawParams is Map) {
       rawParams.forEach((k, v) {
@@ -813,10 +924,21 @@ class DrugRecord {
     }
 
     Map<String, Map<String, double>>? routeParams;
+    final routeHalfLifeApparent = <String, bool>{};
     if (raw['route_params'] is Map) {
       routeParams = {};
       (raw['route_params'] as Map).forEach((k, v) {
         if (v is Map) {
+          if (v.containsKey('half_life_apparent')) {
+            final flag = v['half_life_apparent'];
+            if (flag is bool) {
+              routeHalfLifeApparent[k.toString().toLowerCase()] = flag;
+            } else if (strict) {
+              throw FormatException(
+                'DrugRecord("$drugId") route_params["$k"] "half_life_apparent" must be a bool (got $flag)',
+              );
+            }
+          }
           final inner = <String, double>{};
           v.forEach((ik, iv) {
             if (iv is num) {
@@ -870,6 +992,31 @@ class DrugRecord {
       }
     }
 
+    // tiers_not_applicable / tiers_status: top-level dataset fields, with a
+    // nested-in-dosage_tiers fallback. Open-vocabulary strings preserved
+    // verbatim; a bare `true` means "not applicable, reason unstated".
+    String? parseTiersMarker(String key) {
+      dynamic rawValue = raw[key];
+      if (rawValue == null && raw['dosage_tiers'] is Map) {
+        rawValue = (raw['dosage_tiers'] as Map)[key];
+      }
+      if (rawValue == null) return null;
+      if (rawValue == true) {
+        return key == 'tiers_not_applicable' ? 'not_applicable' : null;
+      }
+      final text = rawValue.toString().trim();
+      if (text.isEmpty) return null;
+      if (rawValue is! String && strict) {
+        throw FormatException(
+          'DrugRecord("$drugId") has non-string $key: $rawValue',
+        );
+      }
+      return text;
+    }
+
+    final tiersNotApplicable = parseTiersMarker('tiers_not_applicable');
+    final tiersStatus = parseTiersMarker('tiers_status');
+
     double? ddiWashoutH;
     if (raw.containsKey('ddi_washout_h') && raw['ddi_washout_h'] != null) {
       final rawWashout = raw['ddi_washout_h'];
@@ -921,6 +1068,52 @@ class DrugRecord {
       }
     }
 
+    final secondaryDdiClasses = <String>[];
+    final rawSecondary = raw['secondary_ddi_classes'];
+    if (rawSecondary != null) {
+      if (rawSecondary is! List) {
+        if (strict) {
+          throw FormatException(
+            'DrugRecord("$drugId") "secondary_ddi_classes" must be a list of class ids',
+          );
+        }
+      } else {
+        final primary = raw['ddi_class']?.toString().trim();
+        for (final entry in rawSecondary) {
+          if (entry is! String || entry.trim().isEmpty) {
+            if (strict) {
+              throw FormatException(
+                'DrugRecord("$drugId") "secondary_ddi_classes" entries must be non-empty strings',
+              );
+            }
+            continue;
+          }
+          final cls = entry.trim();
+          if (cls != primary && !secondaryDdiClasses.contains(cls)) {
+            secondaryDdiClasses.add(cls);
+          }
+        }
+      }
+    }
+
+    String? aliasOf;
+    final rawAliasOf = raw['alias_of'];
+    if (rawAliasOf != null) {
+      if (rawAliasOf is String && rawAliasOf.trim().isNotEmpty) {
+        aliasOf = rawAliasOf.trim();
+        if (strict && aliasOf == drugId) {
+          throw FormatException(
+            'DrugRecord("$drugId") "alias_of" must not point at itself',
+          );
+        }
+        if (aliasOf == drugId) aliasOf = null;
+      } else if (strict) {
+        throw FormatException(
+          'DrugRecord("$drugId") "alias_of" must be a non-empty string',
+        );
+      }
+    }
+
     return DrugRecord(
       drugId: drugId,
       name: name,
@@ -935,6 +1128,8 @@ class DrugRecord {
           const [],
       category: raw['category']?.toString(),
       ddiClass: raw['ddi_class']?.toString(),
+      secondaryDdiClasses: List.unmodifiable(secondaryDdiClasses),
+      aliasOf: aliasOf,
       pdMode: PdMode.fromId(raw['pd_mode']?.toString()),
       journalGroup: JournalGroup.fromId(raw['journal_group']?.toString()),
       generalGroup:
@@ -951,11 +1146,15 @@ class DrugRecord {
       allometricWeight: raw['allometric_weight'] == true,
       trackedOnly: trackedOnly,
       estimatedPk: raw['estimated_pk'] == true,
+      halfLifeApparent: halfLifeApparent,
+      routeHalfLifeApparent: Map.unmodifiable(routeHalfLifeApparent),
       parameters: params,
       routeParams: routeParams,
       durationPhases: durationPhases,
       dosageTiers: dosageTiers,
       routeDosageTiers: routeDosageTiers,
+      tiersNotApplicable: tiersNotApplicable,
+      tiersStatus: tiersStatus,
       activeMetabolite: ActiveMetaboliteSpec.parse(
         raw['active_metabolite'],
         drugId: drugId,
@@ -981,6 +1180,9 @@ class DrugRecord {
     if (tags.isNotEmpty) 'tags': tags,
     if (category != null) 'category': category,
     if (ddiClass != null && ddiClass!.isNotEmpty) 'ddi_class': ddiClass,
+    if (secondaryDdiClasses.isNotEmpty)
+      'secondary_ddi_classes': secondaryDdiClasses,
+    if (aliasOf != null && aliasOf!.isNotEmpty) 'alias_of': aliasOf,
     if (pdMode != null) 'pd_mode': pdMode!.id,
     if (journalGroup != null) 'journal_group': journalGroup!.id,
     if (generalGroup != null) 'general_group': generalGroup,
@@ -995,8 +1197,24 @@ class DrugRecord {
     if (allometricWeight) 'allometric_weight': true,
     if (trackedOnly) 'tracked_only': true,
     if (estimatedPk) 'estimated_pk': true,
-    'parameters': parameters,
-    if (routeParams != null) 'route_params': routeParams,
+    'parameters': {
+      ...parameters,
+      if (halfLifeApparent) 'half_life_apparent': true,
+    },
+    if (routeParams != null || routeHalfLifeApparent.isNotEmpty)
+      'route_params': {
+        for (final entry in (routeParams ?? const {}).entries)
+          entry.key: {
+            ...entry.value,
+            if (routeHalfLifeApparent[entry.key] == true)
+              'half_life_apparent': true,
+            if (routeHalfLifeApparent[entry.key] == false)
+              'half_life_apparent': false,
+          },
+        for (final entry in routeHalfLifeApparent.entries)
+          if (!(routeParams?.containsKey(entry.key) ?? false))
+            entry.key: {'half_life_apparent': entry.value},
+      },
     if (durationPhases != null)
       'duration_phases': durationPhases!.map((k, v) => MapEntry(k, v.toJson())),
     if (dosageTiers != null || routeDosageTiers != null)
@@ -1005,6 +1223,10 @@ class DrugRecord {
         if (routeDosageTiers != null && routeDosageTiers!.isNotEmpty)
           'routes': routeDosageTiers!.map((k, v) => MapEntry(k, v.toJson())),
       },
+    if (tiersNotApplicable != null && tiersNotApplicable!.isNotEmpty)
+      'tiers_not_applicable': tiersNotApplicable,
+    if (tiersStatus != null && tiersStatus!.isNotEmpty)
+      'tiers_status': tiersStatus,
     if (activeMetabolite != null)
       'active_metabolite': activeMetabolite!.toJson(),
     if (ddiWashoutH != null && ddiWashoutH! > 0) 'ddi_washout_h': ddiWashoutH,
@@ -1012,6 +1234,31 @@ class DrugRecord {
     if (logP != null && logP!.isFinite) 'log_p': logP,
   };
 }
+
+/// Follows the `alias_of` chain starting at [drugId] and returns the
+/// canonical drug id.
+///
+/// Cycle-safe: a visited set stops the walk before revisiting an id, and a
+/// hop whose target is absent from [drugsById] is not taken, so the result
+/// always names an entry that exists whenever [drugId] itself does (the
+/// last resolvable entry on a broken/cyclic chain). Unknown ids are
+/// returned unchanged.
+String resolveAliasId(String drugId, Map<String, DrugRecord> drugsById) {
+  var current = drugId;
+  final visited = <String>{current};
+  while (true) {
+    final target = drugsById[current]?.aliasOf;
+    if (target == null || target.isEmpty) return current;
+    if (!drugsById.containsKey(target)) return current;
+    if (!visited.add(target)) return current;
+    current = target;
+  }
+}
+
+/// Alias-following lookup: returns the canonical [DrugRecord] for [drugId]
+/// (see [resolveAliasId]), or null when [drugId] is not in [drugsById].
+DrugRecord? resolveAlias(String drugId, Map<String, DrugRecord> drugsById) =>
+    drugsById[resolveAliasId(drugId, drugsById)];
 
 class DoseRecord {
   const DoseRecord({
@@ -1077,6 +1324,7 @@ class SimulationOutput {
     this.metaboliteConcentrations,
     this.activeMetaboliteName,
     this.betaTargetUnreachable = false,
+    this.halfLifeApparent = false,
   });
 
   final List<double> timeH;
@@ -1094,6 +1342,14 @@ class SimulationOutput {
   /// than treating the curve as a true two-compartment profile.
   final bool betaTargetUnreachable;
 
+  /// Diagnostic: true when any contributing dose used an apparent
+  /// (flip-flop / release-limited) half-life
+  /// (`DrugRecord.isHalfLifeApparentForRoute`). Such a value describes
+  /// release/persistence, not systemic elimination, so it is excluded from
+  /// clearance calibration: MAP `clMultiplier` scaling and allometric ke
+  /// scaling do not move it. Consumers should surface this so a fitted
+  /// clearance is not read as identified from the terminal slope.
+  final bool halfLifeApparent;
   /// Optional potency-weighted active metabolite concentration trajectory
   /// aligned with [timeH] (already included in total active-moiety
   /// [concentrations] when present).

@@ -17,6 +17,13 @@ DdiSeverity? tryParseDdiSeverity(String? raw) => switch (raw?.trim()) {
 DdiSeverity parseDdiSeverity(String? raw) =>
     tryParseDdiSeverity(raw) ?? DdiSeverity.lowRisk;
 
+/// True when a DDI rule source carries the dataset's `UNVERIFIED` marker
+/// (e.g. `UNVERIFIED: harm-reduction community source; ...`): the pair /
+/// severity rests on community reports or class extrapolation rather than
+/// direct clinical evidence for that combination.
+bool isUnverifiedDdiSource(String source) =>
+    source.trim().toUpperCase().startsWith('UNVERIFIED');
+
 class DdiClassInfo {
   const DdiClassInfo({
     required this.id,
@@ -102,6 +109,31 @@ class DdiInteraction {
   /// opioid/BZD + alcohol/GHB) that must never downgrade below [DdiSeverity.unsafe]
   /// even at light doses and hit [DdiSeverity.danger] at moderate/common doses.
   final bool highLethalityPair;
+
+  /// Evidence downgrade flag: any source carries the `UNVERIFIED` marker.
+  ///
+  /// Derived from [sources] so it can never drift from the dataset text.
+  /// A rule whose sources are *only* `UNVERIFIED`-marked
+  /// ([unverifiedOnly]) keeps its [severity] and stays visible in lookup /
+  /// list views (greyed, with an unverified-evidence label), but like
+  /// [DdiSeverity.lowRisk] it never raises an active alert and never enters
+  /// multi-drug aggregation. A mixed rule that also carries an FDA /
+  /// literature source is not downgraded: the verified source supports
+  /// active alerting.
+  bool get unverified => sources.any(isUnverifiedDdiSource);
+
+  /// True when at least one source is not `UNVERIFIED`-marked.
+  bool get hasVerifiedSource =>
+      sources.any((s) => s.trim().isNotEmpty && !isUnverifiedDdiSource(s));
+
+  /// True when the rule's only evidence is `UNVERIFIED`-marked.
+  bool get unverifiedOnly => unverified && !hasVerifiedSource;
+
+  /// Whether this rule may raise an active (popup) alert: every severity
+  /// except [DdiSeverity.lowRisk], and never when [unverifiedOnly]
+  /// (mixed verified + `UNVERIFIED` sources still alert).
+  bool get triggersActiveAlert =>
+      severity != DdiSeverity.lowRisk && !unverifiedOnly;
 
   String get zhSummary => zhCn;
   String get enSummary => en;

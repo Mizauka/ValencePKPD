@@ -30,6 +30,7 @@ class TwoCompartmentParams {
 TwoCompartmentParams createTwoCompartment(
   Map<String, double> params, {
   double alloFactor = 1.0,
+  bool halfLifeApparent = false,
 }) {
   final safeAllo =
       (alloFactor.isFinite && alloFactor > 0) ? alloFactor : 1.0;
@@ -53,7 +54,10 @@ TwoCompartmentParams createTwoCompartment(
     final keBase = halfLife > 0
         ? math.ln2 / halfLife
         : (params['k10'] ?? params['k_clear'] ?? 0.01579);
-    final ke = keBase * safeAllo;
+    // Apparent half-life: release-limited terminal slope, no allometric
+    // clearance scaling (explicit k10/k_clear remain systemic).
+    final ke =
+        keBase * ((halfLife > 0 && halfLifeApparent) ? 1.0 : safeAllo);
     return TwoCompartmentParams(
       f: f,
       ka: ka,
@@ -81,7 +85,8 @@ TwoCompartmentParams createTwoCompartment(
   }
 
   final betaTarget =
-      (halfLife > 0 ? math.ln2 / halfLife : 0.01579) * safeAllo;
+      (halfLife > 0 ? math.ln2 / halfLife : 0.01579) *
+      ((halfLife > 0 && halfLifeApparent) ? 1.0 : safeAllo);
   if (k21 > betaTarget + 1e-9) {
     final k10 = (betaTarget * (k12 + k21 - betaTarget)) / (k21 - betaTarget);
     final s = k10 + k12 + k21;

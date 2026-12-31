@@ -555,6 +555,7 @@ SimulationOutput applyCalibrationToSimulationOutput(
     metaboliteConcentrations: scaledMet,
     activeMetaboliteName: sim.activeMetaboliteName,
     betaTargetUnreachable: sim.betaTargetUnreachable,
+    halfLifeApparent: sim.halfLifeApparent,
   );
 }
 
@@ -611,6 +612,7 @@ class IndividualPkMapEstimate {
     required this.objectiveValue,
     this.calibratedOutput,
     this.betaTargetUnreachable = false,
+    this.halfLifeApparent = false,
   });
 
   final double clMultiplier;
@@ -627,6 +629,14 @@ class IndividualPkMapEstimate {
   /// baseline parameter set that was already unreachable, never a degradation
   /// manufactured by the MAP search itself.
   final bool betaTargetUnreachable;
+
+  /// Diagnostic: true when a contributing dose used an apparent
+  /// (flip-flop / release-limited) half-life. That value was excluded from
+  /// clearance calibration — MAP scaling never moved it — so
+  /// [clMultiplier] is identified only by any explicit systemic rates and
+  /// otherwise shrinks to its prior; it must not be read as clearance
+  /// estimated from the terminal slope.
+  final bool halfLifeApparent;
 }
 
 /// Solves the 2-parameter log-normal MAP objective over `(etaCl, etaFv)` by

@@ -45,7 +45,9 @@ List<SimulationOutput> simulatePk({
 
   final grouped = <String, List<({DoseRecord dose, DrugRecord drug})>>{};
   for (final dose in doses) {
-    final drug = drugsById[dose.drugId];
+    // Alias entries (brand/salt duplicates) simulate as their canonical
+    // record so historical doses recorded under either id merge.
+    final drug = resolveAlias(dose.drugId, drugsById);
     if (drug == null) continue;
     if (excludeEffectDrugs && isEffectJournalDrug(drug)) continue;
     final gid = resolveDrugGroupId(drug);
@@ -97,11 +99,16 @@ CalibrationBand? computeCalibrationBand({
 
 Map<String, double> _scaleClearanceParamMap(
   Map<String, double> params,
-  double clMultiplier,
-) {
+  double clMultiplier, {
+  bool halfLifeApparent = false,
+}) {
   final out = Map<String, double>.from(params);
+  // An apparent (flip-flop / release-limited) half-life is not systemic
+  // elimination: MAP clearance scaling must not move it, otherwise the fit
+  // would read a release rate as identified clearance. Explicit systemic
+  // rates below (k_clear, depot_clearance, ...) still scale.
   final hl = out['half_life'];
-  if (hl != null && hl > 0) {
+  if (!halfLifeApparent && hl != null && hl > 0) {
     out['half_life'] = hl / clMultiplier;
   }
   final kClear = out['k_clear'];
@@ -164,7 +171,11 @@ DrugRecord _scaleDrugClearance(DrugRecord drug, double clMultiplier) {
       ? null
       : {
           for (final entry in drug.routeParams!.entries)
-            entry.key: _scaleClearanceParamMap(entry.value, clMultiplier),
+            entry.key: _scaleClearanceParamMap(
+              entry.value,
+              clMultiplier,
+              halfLifeApparent: drug.isHalfLifeApparentForRoute(entry.key),
+            ),
         };
   return DrugRecord(
     drugId: drug.drugId,
@@ -174,6 +185,8 @@ DrugRecord _scaleDrugClearance(DrugRecord drug, double clMultiplier) {
     tags: drug.tags,
     category: drug.category,
     ddiClass: drug.ddiClass,
+    secondaryDdiClasses: drug.secondaryDdiClasses,
+    aliasOf: drug.aliasOf,
     pdMode: drug.pdMode,
     journalGroup: drug.journalGroup,
     generalGroup: drug.generalGroup,
@@ -188,7 +201,13 @@ DrugRecord _scaleDrugClearance(DrugRecord drug, double clMultiplier) {
     allometricWeight: drug.allometricWeight,
     trackedOnly: drug.trackedOnly,
     estimatedPk: drug.estimatedPk,
-    parameters: _scaleClearanceParamMap(drug.parameters, clMultiplier),
+    halfLifeApparent: drug.halfLifeApparent,
+    routeHalfLifeApparent: drug.routeHalfLifeApparent,
+    parameters: _scaleClearanceParamMap(
+      drug.parameters,
+      clMultiplier,
+      halfLifeApparent: drug.halfLifeApparent,
+    ),
     routeParams: scaledRouteParams,
     durationPhases: drug.durationPhases,
     dosageTiers: drug.dosageTiers,
@@ -313,6 +332,7 @@ IndividualPkMapEstimate? estimateIndividualPkMap({
     usedObsCount: fit.usedObsCount,
     objectiveValue: fit.objectiveValue,
     betaTargetUnreachable: bestSim.betaTargetUnreachable,
+    halfLifeApparent: bestSim.halfLifeApparent,
     calibratedOutput: SimulationOutput(
       timeH: bestSim.timeH,
       concentrations: calibratedConc,
@@ -324,6 +344,7 @@ IndividualPkMapEstimate? estimateIndividualPkMap({
       metaboliteConcentrations: calibratedMet,
       activeMetaboliteName: bestSim.activeMetaboliteName,
       betaTargetUnreachable: bestSim.betaTargetUnreachable,
+      halfLifeApparent: bestSim.halfLifeApparent,
     ),
   );
 }
@@ -882,13 +903,17 @@ SimulationOutput? _simulateGroup({
     final hlStretch = (itemAllo.isFinite && itemAllo > 1e-6 && itemAllo < 1.0)
         ? (1.0 / itemAllo)
         : 1.0;
+    final parentHlStretch =
+        (hl > 0 && item.drug.isHalfLifeApparentForRoute(route))
+        ? 1.0
+        : hlStretch;
     final estHalfLife =
         (hl > 0
             ? hl
             : (beta > 0
                   ? math.ln2 / beta
                   : (kClear > 0 ? math.ln2 / kClear : 0.0))) *
-        hlStretch;
+        parentHlStretch;
     if (estHalfLife.isFinite && estHalfLife > maxHalfLifeH) {
       maxHalfLifeH = estHalfLife;
     }
@@ -1092,6 +1117,9 @@ SimulationOutput? _simulateGroup({
     betaTargetUnreachable: preparedDoses.any(
       (d) => d.kernel.betaTargetUnreachable,
     ),
+    halfLifeApparent: preparedDoses.any(
+      (d) => d.drug.isHalfLifeApparentForRoute(d.route),
+    ),
   );
 }
 
@@ -1118,6 +1146,7 @@ _DoseKernel _buildDoseKernel(
   final mergedParams = routeOverride != null
       ? {...drug.parameters, ...routeOverride}
       : drug.parameters;
+  final halfLifeApparent = drug.isHalfLifeApparentForRoute(route);
 
   double horizonFromRate(double minRate, [double floorH = 168.0]) {
     if (!minRate.isFinite || minRate <= 0) return 24.0 * 60.0;
@@ -1203,9 +1232,11 @@ _DoseKernel _buildDoseKernel(
 
   if (route == 'intravenous' || mergedParams['iv_bolus'] == 1) {
     final hl = mergedParams['half_life'] ?? 0.0;
-    final ke =
-        (hl > 0 ? math.ln2 / hl : (mergedParams['k_clear'] ?? 0.41)) *
-        alloFactor;
+    // Apparent half-life: release-limited, not systemic ke — no allometric
+    // clearance scaling. An explicit k_clear remains systemic and scales.
+    final ke = hl > 0
+        ? (math.ln2 / hl) * (halfLifeApparent ? 1.0 : alloFactor)
+        : (mergedParams['k_clear'] ?? 0.41) * alloFactor;
     final f = (mergedParams['bioavailability'] ?? 1.0) * molarFactor;
     return (
       evalAmount: (tau, doseMg) => ivBolusAmount(tau, doseMg, ke, f),
@@ -1275,7 +1306,11 @@ _DoseKernel _buildDoseKernel(
     }
 
     if (routeOverride != null) {
-      final scaledParams = _withAllometricKe(mergedParams, alloFactor);
+      final scaledParams = _withAllometricKe(
+        mergedParams,
+        alloFactor,
+        halfLifeApparent: halfLifeApparent,
+      );
       final model = createOneCompartment(scaledParams);
       final minRate = math.min(
         model.ka > 0 ? model.ka : double.infinity,
@@ -1334,9 +1369,11 @@ _DoseKernel _buildDoseKernel(
   if (drug.modelType == ModelType.biExponential) {
     final hl = mergedParams['half_life'] ?? 0.0;
     final alpha = (mergedParams['alpha'] ?? 0.25) * alloFactor;
-    final beta =
-        (mergedParams['beta'] ?? (hl > 0 ? math.ln2 / hl : math.ln2 / 43.9)) *
-        alloFactor;
+    final explicitBeta = mergedParams['beta'];
+    final beta = explicitBeta != null
+        ? explicitBeta * alloFactor
+        : (hl > 0 ? math.ln2 / hl : math.ln2 / 43.9) *
+              (halfLifeApparent ? 1.0 : alloFactor);
     final minRate = math.min(
       math.min(mergedParams['ka'] ?? 0.5, alpha),
       beta,
@@ -1349,6 +1386,7 @@ _DoseKernel _buildDoseKernel(
         molarFactor,
         weightKg: weightKg,
         alloFactor: alloFactor,
+        halfLifeApparent: halfLifeApparent,
       ),
       maxTau: horizonFromRate(minRate, 24.0 * 7),
       betaTargetUnreachable: false,
@@ -1356,7 +1394,11 @@ _DoseKernel _buildDoseKernel(
   }
 
   if (drug.modelType == ModelType.twoCompartment) {
-    final model = createTwoCompartment(mergedParams, alloFactor: alloFactor);
+    final model = createTwoCompartment(
+      mergedParams,
+      alloFactor: alloFactor,
+      halfLifeApparent: halfLifeApparent,
+    );
     final minRate = math.min(
       math.min(
         model.ka > 0 ? model.ka : double.infinity,
@@ -1373,7 +1415,11 @@ _DoseKernel _buildDoseKernel(
   }
 
   final model = createOneCompartment(
-    _withAllometricKe(mergedParams, alloFactor),
+    _withAllometricKe(
+      mergedParams,
+      alloFactor,
+      halfLifeApparent: halfLifeApparent,
+    ),
   );
   final minRate = math.min(
     model.ka > 0 ? model.ka : double.infinity,
@@ -1421,7 +1467,13 @@ _DoseKernel? _buildActiveMetaboliteKernel({
             mergedParams['k10'] ??
             mergedParams['beta'] ??
             0.1);
-  final parentKe = parentKeBase * alloFactor;
+  // With an apparent parent half-life the formation pole is the release
+  // rate, not systemic clearance, so it takes no allometric scaling.
+  final parentKe =
+      parentKeBase *
+      ((parentHl > 0 && drug.isHalfLifeApparentForRoute(route))
+          ? 1.0
+          : alloFactor);
   final kElimMet = (math.ln2 / met.halfLife) * alloFactor;
 
   final metMw =
@@ -1478,11 +1530,14 @@ _DoseKernel? _buildActiveMetaboliteKernel({
 
 Map<String, double> _withAllometricKe(
   Map<String, double> params,
-  double alloFactor,
-) {
+  double alloFactor, {
+  bool halfLifeApparent = false,
+}) {
   if ((alloFactor - 1.0).abs() < 1e-9) return params;
   final out = Map<String, double>.from(params);
-  if ((out['half_life'] ?? 0) > 0) {
+  // Apparent half-life is release-limited: body-size clearance scaling
+  // applies to systemic k_clear below, never to the apparent value.
+  if (!halfLifeApparent && (out['half_life'] ?? 0) > 0) {
     out['half_life'] = out['half_life']! / alloFactor;
   }
   if ((out['k_clear'] ?? 0) > 0) {

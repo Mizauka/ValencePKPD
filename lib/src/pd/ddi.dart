@@ -202,6 +202,62 @@ String? classifyDrugDdiGroup(DrugRecord? drug) {
   };
 }
 
+/// All DDI classes a drug participates in: the primary class from
+/// [classifyDrugDdiGroup] first (when any), then its
+/// `secondary_ddi_classes` in dataset order, deduplicated.
+///
+/// A drug whose primary classification is null but which declares secondary
+/// classes still participates through those classes alone.
+List<String> classifyDrugDdiClasses(DrugRecord? drug) {
+  if (drug == null) return const [];
+  final out = <String>[];
+  final primary = classifyDrugDdiGroup(drug);
+  if (primary != null && primary.isNotEmpty) out.add(primary);
+  for (final cls in drug.secondaryDdiClasses) {
+    final trimmed = cls.trim();
+    if (trimmed.isNotEmpty && !out.contains(trimmed)) out.add(trimmed);
+  }
+  return List.unmodifiable(out);
+}
+
+/// Best (highest-severity) rule across the Cartesian product of two drugs'
+/// class sets (primary + secondary on both sides), or null when no pair
+/// matches or every match is lookup-only (`lowRisk` or `unverifiedOnly`).
+///
+/// This is the single gate for every active-alert path
+/// ([evaluateActiveInteractions], [evaluateCandidateInteractions],
+/// [evaluateBatchCandidateInteractions] and their aggregation), so an
+/// purely-unverified rule can neither raise an alert on its own nor
+/// escalate an aggregated cluster; mixed verified + `UNVERIFIED` rules
+/// alert normally. Lookup/list paths ([DdiConfig.lookupInteraction],
+/// [DdiConfig.visibleInteractions]) intentionally keep all rules.
+///
+/// Ties keep the earliest class pair in iteration order — primary×primary
+/// first — so a primary-class rule is never displaced by an equal-severity
+/// secondary rule, and each drug pair yields at most one warning.
+({DdiInteraction rule, String classA, String classB})?
+lookupBestClassInteraction(
+  List<String> classesA,
+  List<String> classesB, {
+  DdiConfig config = DdiConfig.empty,
+}) {
+  ({DdiInteraction rule, String classA, String classB})? best;
+  for (final a in classesA) {
+    for (final b in classesB) {
+      // Same-class pairing only fires on an explicit intra-class (a, a)
+      // rule in the dataset, exactly as lookupInteraction requires.
+      final rule = config.lookupInteraction(a, b);
+      if (rule == null || !rule.triggersActiveAlert) continue;
+      if (best == null ||
+          _kSeverityRank[rule.severity]! >
+              _kSeverityRank[best.rule.severity]!) {
+        best = (rule: rule, classA: a, classB: b);
+      }
+    }
+  }
+  return best;
+}
+
 DdiInteraction? lookupClassInteraction(
   String a,
   String b, {
@@ -422,6 +478,15 @@ const Map<String, double> _kClassSedationWeight = {
   'sedating_antidepressant': 0.45,
   'sedating_antihistamine': 0.40,
   'mood_stabilizer_anticonvulsant': 0.30,
+  'z_drug': 0.80,
+  'gaba_b_agonist': 0.65,
+  'muscle_relaxant': 0.45,
+  'enzyme_inducing_anticonvulsant': 0.30,
+  'snri': 0.25,
+  'hypotensive_agent': 0.25,
+  'anticholinergic_agent': 0.35,
+  'qt_prolonging': 0.10,
+  'cyp_inhibitor': 0.10,
 };
 
 const Set<String> _kAggregatableMechanisms = {
@@ -439,6 +504,7 @@ class _ActiveDrugDoseContext {
   const _ActiveDrugDoseContext({
     required this.drug,
     required this.ddiClass,
+    required this.ddiClasses,
     required this.endH,
     required this.doseTier,
     required this.tierLoad,
@@ -446,7 +512,12 @@ class _ActiveDrugDoseContext {
   });
 
   final DrugRecord drug;
+
+  /// Primary class (sedation weighting / participant display).
   final String ddiClass;
+
+  /// Primary + secondary classes used for rule lookup.
+  final List<String> ddiClasses;
   final double endH;
   final DoseSeverityTier? doseTier;
   final double tierLoad;
@@ -466,6 +537,8 @@ class _EvaluatedPairHit {
     required this.itemA,
     required this.itemB,
     required this.rule,
+    required this.matchedClassA,
+    required this.matchedClassB,
     required this.adjustedSeverity,
     required this.overlapEndH,
     required this.isRoutineDoseDowngraded,
@@ -474,6 +547,10 @@ class _EvaluatedPairHit {
   final _ActiveDrugDoseContext itemA;
   final _ActiveDrugDoseContext itemB;
   final DdiInteraction rule;
+
+  /// The class pair (possibly secondary) whose rule fired.
+  final String matchedClassA;
+  final String matchedClassB;
   final DdiSeverity adjustedSeverity;
   final double overlapEndH;
   final bool isRoutineDoseDowngraded;
@@ -837,8 +914,8 @@ ActiveDdiWarning _buildSinglePairWarning(_EvaluatedPairHit pair) {
     drugBId: pair.itemB.drug.drugId,
     drugAName: _preferredDisplayName(pair.itemA.drug),
     drugBName: _preferredDisplayName(pair.itemB.drug),
-    classA: pair.itemA.ddiClass,
-    classB: pair.itemB.ddiClass,
+    classA: pair.matchedClassA,
+    classB: pair.matchedClassB,
     severity: pair.adjustedSeverity,
     zhCnSummary: dynamicCopy?.zhCn ?? rule.zhCn,
     zhTwSummary: dynamicCopy?.zhTw ?? rule.zhTw,
@@ -1026,13 +1103,13 @@ List<ActiveDdiWarning> evaluateActiveInteractions(
   final activeDosesByDrug = <String, List<DoseRecord>>{};
   final endHByDrug = <String, double>{};
   final drugById = <String, DrugRecord>{};
-  final classById = <String, String>{};
+  final classesById = <String, List<String>>{};
 
   for (final d in doses) {
     final drug = getDrug(d.drugId);
     if (drug == null) continue;
-    final ddiClass = classifyDrugDdiGroup(drug);
-    if (ddiClass == null) continue;
+    final ddiClasses = classifyDrugDdiClasses(drug);
+    if (ddiClasses.isEmpty) continue;
     if (refNowH < d.timestamp) continue;
     final endH = resolveDoseActiveEndH(
       drug,
@@ -1043,12 +1120,15 @@ List<ActiveDdiWarning> evaluateActiveInteractions(
     );
     if (refNowH > endH) continue;
 
-    drugById[d.drugId] = drug;
-    classById[d.drugId] = ddiClass;
-    activeDosesByDrug.putIfAbsent(d.drugId, () => []).add(d);
-    final prevEnd = endHByDrug[d.drugId];
+    // Key by the resolved record's id so doses recorded under an alias
+    // entry and its canonical entry merge into one participant instead of
+    // pairing with themselves.
+    drugById[drug.drugId] = drug;
+    classesById[drug.drugId] = ddiClasses;
+    activeDosesByDrug.putIfAbsent(drug.drugId, () => []).add(d);
+    final prevEnd = endHByDrug[drug.drugId];
     if (prevEnd == null || endH > prevEnd) {
-      endHByDrug[d.drugId] = endH;
+      endHByDrug[drug.drugId] = endH;
     }
   }
 
@@ -1064,7 +1144,8 @@ List<ActiveDdiWarning> evaluateActiveInteractions(
     contexts.add(
       _ActiveDrugDoseContext(
         drug: drug,
-        ddiClass: classById[entry.key]!,
+        ddiClass: classesById[entry.key]!.first,
+        ddiClasses: classesById[entry.key]!,
         endH: endHByDrug[entry.key]!,
         doseTier: load.tier,
         tierLoad: load.tierLoad,
@@ -1080,8 +1161,13 @@ List<ActiveDdiWarning> evaluateActiveInteractions(
     for (var j = i + 1; j < contexts.length; j++) {
       final itemA = contexts[i];
       final itemB = contexts[j];
-      final rule = config.lookupInteraction(itemA.ddiClass, itemB.ddiClass);
-      if (rule == null || rule.severity == DdiSeverity.lowRisk) continue;
+      final best = lookupBestClassInteraction(
+        itemA.ddiClasses,
+        itemB.ddiClasses,
+        config: config,
+      );
+      if (best == null) continue;
+      final rule = best.rule;
       final ids = [itemA.drug.drugId, itemB.drug.drugId]..sort();
       final pairKey = ids.join('::');
       if (!seenPairs.add(pairKey)) continue;
@@ -1095,6 +1181,8 @@ List<ActiveDdiWarning> evaluateActiveInteractions(
           itemA: itemA,
           itemB: itemB,
           rule: rule,
+          matchedClassA: best.classA,
+          matchedClassB: best.classB,
           adjustedSeverity: evaluated.severity,
           overlapEndH: math.min(itemA.endH, itemB.endH),
           isRoutineDoseDowngraded: evaluated.downgraded,
@@ -1119,8 +1207,9 @@ List<ActiveDdiWarning> evaluateCandidateInteractions({
   UserPhysiology? physiology,
 }) {
   final effectiveWeightKg = physiology?.safeWeightKg ?? weightKg;
-  final candidateClass = classifyDrugDdiGroup(candidateDrug);
-  if (candidateClass == null || candidateRoute.toLowerCase() == 'patchremove') {
+  final candidateClasses = classifyDrugDdiClasses(candidateDrug);
+  if (candidateClasses.isEmpty ||
+      candidateRoute.toLowerCase() == 'patchremove') {
     return const [];
   }
 
@@ -1157,7 +1246,8 @@ List<ActiveDdiWarning> evaluateCandidateInteractions({
   );
   final candidateCtx = _ActiveDrugDoseContext(
     drug: candidateDrug,
-    ddiClass: candidateClass,
+    ddiClass: candidateClasses.first,
+    ddiClasses: candidateClasses,
     endH: candidateEndH,
     doseTier: candidateLoad.tier,
     tierLoad: candidateLoad.tierLoad,
@@ -1167,23 +1257,23 @@ List<ActiveDdiWarning> evaluateCandidateInteractions({
   final otherDosesByDrug = <String, List<DoseRecord>>{};
   final otherOverlapEndByDrug = <String, double>{};
   final otherDrugById = <String, DrugRecord>{};
-  final otherClassById = <String, String>{};
+  final otherClassesById = <String, List<String>>{};
 
   for (final d in existingDoses) {
     if (d.drugId == candidateDrug.drugId) continue;
     final other = getDrug(d.drugId);
-    if (other == null) continue;
-    final otherClass = classifyDrugDdiGroup(other);
-    if (otherClass == null) continue;
+    if (other == null || other.drugId == candidateDrug.drugId) continue;
+    final otherClasses = classifyDrugDdiClasses(other);
+    if (otherClasses.isEmpty) continue;
     final otherEndH = resolveDoseActiveEndH(other, d, allDoses: existingDoses);
     if (candidateTimeH <= otherEndH && d.timestamp <= candidateEndH) {
       final overlapEnd = math.min(candidateEndH, otherEndH);
-      otherDrugById[d.drugId] = other;
-      otherClassById[d.drugId] = otherClass;
-      otherDosesByDrug.putIfAbsent(d.drugId, () => []).add(d);
-      final prevEnd = otherOverlapEndByDrug[d.drugId];
+      otherDrugById[other.drugId] = other;
+      otherClassesById[other.drugId] = otherClasses;
+      otherDosesByDrug.putIfAbsent(other.drugId, () => []).add(d);
+      final prevEnd = otherOverlapEndByDrug[other.drugId];
       if (prevEnd == null || overlapEnd > prevEnd) {
-        otherOverlapEndByDrug[d.drugId] = overlapEnd;
+        otherOverlapEndByDrug[other.drugId] = overlapEnd;
       }
     }
   }
@@ -1191,9 +1281,14 @@ List<ActiveDdiWarning> evaluateCandidateInteractions({
   final pairHits = <_EvaluatedPairHit>[];
   for (final entry in otherDosesByDrug.entries) {
     final other = otherDrugById[entry.key]!;
-    final otherClass = otherClassById[entry.key]!;
-    final rule = config.lookupInteraction(candidateClass, otherClass);
-    if (rule == null || rule.severity == DdiSeverity.lowRisk) continue;
+    final otherClasses = otherClassesById[entry.key]!;
+    final best = lookupBestClassInteraction(
+      candidateClasses,
+      otherClasses,
+      config: config,
+    );
+    if (best == null) continue;
+    final rule = best.rule;
 
     final otherLoad = _evaluateActiveDrugLoad(
       drug: other,
@@ -1203,7 +1298,8 @@ List<ActiveDdiWarning> evaluateCandidateInteractions({
     );
     final otherCtx = _ActiveDrugDoseContext(
       drug: other,
-      ddiClass: otherClass,
+      ddiClass: otherClasses.first,
+      ddiClasses: otherClasses,
       endH: otherOverlapEndByDrug[entry.key]!,
       doseTier: otherLoad.tier,
       tierLoad: otherLoad.tierLoad,
@@ -1219,6 +1315,8 @@ List<ActiveDdiWarning> evaluateCandidateInteractions({
         itemA: candidateCtx,
         itemB: otherCtx,
         rule: rule,
+        matchedClassA: best.classA,
+        matchedClassB: best.classB,
         adjustedSeverity: evaluated.severity,
         overlapEndH: otherOverlapEndByDrug[entry.key]!,
         isRoutineDoseDowngraded: evaluated.downgraded,
@@ -1258,8 +1356,8 @@ List<ActiveDdiWarning> evaluateBatchCandidateInteractions({
   final seenPairs = <String>{};
 
   for (final cand in candidates) {
-    final candClass = classifyDrugDdiGroup(cand.drug);
-    if (candClass == null || cand.route.toLowerCase() == 'patchremove') {
+    final candClasses = classifyDrugDdiClasses(cand.drug);
+    if (candClasses.isEmpty || cand.route.toLowerCase() == 'patchremove') {
       continue;
     }
     final probeDose = DoseRecord(
@@ -1290,7 +1388,8 @@ List<ActiveDdiWarning> evaluateBatchCandidateInteractions({
     );
     final candCtx = _ActiveDrugDoseContext(
       drug: cand.drug,
-      ddiClass: candClass,
+      ddiClass: candClasses.first,
+      ddiClasses: candClasses,
       endH: candEndH,
       doseTier: candLoad.tier,
       tierLoad: candLoad.tierLoad,
@@ -1300,14 +1399,14 @@ List<ActiveDdiWarning> evaluateBatchCandidateInteractions({
     final otherDosesByDrug = <String, List<DoseRecord>>{};
     final otherOverlapByDrug = <String, double>{};
     final otherDrugById = <String, DrugRecord>{};
-    final otherClassById = <String, String>{};
+    final otherClassesById = <String, List<String>>{};
 
     for (final d in syntheticDoses) {
       if (d.drugId == cand.drug.drugId) continue;
       final other = getDrug(d.drugId);
-      if (other == null) continue;
-      final otherClass = classifyDrugDdiGroup(other);
-      if (otherClass == null) continue;
+      if (other == null || other.drugId == cand.drug.drugId) continue;
+      final otherClasses = classifyDrugDdiClasses(other);
+      if (otherClasses.isEmpty) continue;
       final otherEndH = resolveDoseActiveEndH(
         other,
         d,
@@ -1315,21 +1414,26 @@ List<ActiveDdiWarning> evaluateBatchCandidateInteractions({
       );
       if (cand.timeH <= otherEndH && d.timestamp <= candEndH) {
         final overlapEnd = math.min(candEndH, otherEndH);
-        otherDrugById[d.drugId] = other;
-        otherClassById[d.drugId] = otherClass;
-        otherDosesByDrug.putIfAbsent(d.drugId, () => []).add(d);
-        final prevEnd = otherOverlapByDrug[d.drugId];
+        otherDrugById[other.drugId] = other;
+        otherClassesById[other.drugId] = otherClasses;
+        otherDosesByDrug.putIfAbsent(other.drugId, () => []).add(d);
+        final prevEnd = otherOverlapByDrug[other.drugId];
         if (prevEnd == null || overlapEnd > prevEnd) {
-          otherOverlapByDrug[d.drugId] = overlapEnd;
+          otherOverlapByDrug[other.drugId] = overlapEnd;
         }
       }
     }
 
     for (final entry in otherDosesByDrug.entries) {
       final other = otherDrugById[entry.key]!;
-      final otherClass = otherClassById[entry.key]!;
-      final rule = config.lookupInteraction(candClass, otherClass);
-      if (rule == null || rule.severity == DdiSeverity.lowRisk) continue;
+      final otherClasses = otherClassesById[entry.key]!;
+      final best = lookupBestClassInteraction(
+        candClasses,
+        otherClasses,
+        config: config,
+      );
+      if (best == null) continue;
+      final rule = best.rule;
       final ids = [cand.drug.drugId, other.drugId]..sort();
       final pairKey = ids.join('::');
       if (!seenPairs.add(pairKey)) continue;
@@ -1342,7 +1446,8 @@ List<ActiveDdiWarning> evaluateBatchCandidateInteractions({
       );
       final otherCtx = _ActiveDrugDoseContext(
         drug: other,
-        ddiClass: otherClass,
+        ddiClass: otherClasses.first,
+        ddiClasses: otherClasses,
         endH: otherOverlapByDrug[entry.key]!,
         doseTier: otherLoad.tier,
         tierLoad: otherLoad.tierLoad,
@@ -1358,6 +1463,8 @@ List<ActiveDdiWarning> evaluateBatchCandidateInteractions({
           itemA: candCtx,
           itemB: otherCtx,
           rule: rule,
+          matchedClassA: best.classA,
+          matchedClassB: best.classB,
           adjustedSeverity: evaluated.severity,
           overlapEndH: otherOverlapByDrug[entry.key]!,
           isRoutineDoseDowngraded: evaluated.downgraded,
