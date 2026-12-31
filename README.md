@@ -22,6 +22,6 @@ import 'package:valence_pkpd/valence_pkpd.dart';
 
 ## License & Attribution
 
-- Licensed under the **MIT License** — see [`LICENSE`](LICENSE).
-- Portions of the pharmacokinetic simulation models and calibration logic are derived from [Oyama's HRT Tracker](https://github.com/SmirnovaOyama/Oyama-s-HRT-Tracker) (Copyright (c) 2025 Joseph Smirnova Oyama), licensed under the **MIT License**.
+- Licensed under the **GNU General Public License v3.0** — see [`LICENSE`](LICENSE). Versions released before this change remain available under the MIT License.
+- Portions of the pharmacokinetic simulation models and calibration logic are derived from [Oyama's HRT Tracker](https://github.com/SmirnovaOyama/Oyama-s-HRT-Tracker) (Copyright (c) 2025 Joseph Smirnova Oyama), licensed under the **MIT License**; see [`NOTICE`](NOTICE) for the full attribution.
 
