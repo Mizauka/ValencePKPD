@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'physiology.dart';
 import 'types.dart';
 import 'uuid.dart';
 
@@ -9,18 +10,25 @@ import 'uuid.dart';
 /// Centralizes both v2 flat JSON serialization and legacy v1 WASM
 /// double-encoded `calibration` JSON migration in a single schema.
 class ValenceUserData {
-  const ValenceUserData({
+  ValenceUserData({
     this.weightKg = 60.0,
+    UserPhysiology? physiology,
     this.calibrationModel = CalibrationModelType.ratio,
     this.labResults = const [],
-  });
+  }) : physiology = physiology != null
+           ? ((physiology.weightKg - weightKg).abs() > 1e-9
+                 ? physiology.copyWith(weightKg: weightKg)
+                 : physiology)
+           : UserPhysiology.fromWeight(weightKg);
 
   final double weightKg;
+  final UserPhysiology physiology;
   final CalibrationModelType calibrationModel;
   final List<LabResult> labResults;
 
   Map<String, dynamic> toJson() => {
     'weight_kg': weightKg,
+    if (physiology.hasExtendedProfile) 'physiology': physiology.toJson(),
     'calib_model': calibrationModel.id,
     'lab_results': labResults.map((l) => l.toJson()).toList(),
   };
@@ -46,10 +54,23 @@ class ValenceUserData {
   factory ValenceUserData.fromJson(
     Map<String, dynamic> parsed, {
     double fallbackWeightKg = 60.0,
+    UserPhysiology? fallbackPhysiology,
     CalibrationModelType fallbackModel = CalibrationModelType.ratio,
   }) {
     final w = (parsed['weight_kg'] as num?)?.toDouble();
-    final weightKg = (w != null && w.isFinite && w > 0) ? w : fallbackWeightKg;
+    final weightKg = (w != null && w.isFinite && w > 0)
+        ? w
+        : (fallbackPhysiology?.safeWeightKg ?? fallbackWeightKg);
+
+    UserPhysiology physiology =
+        fallbackPhysiology?.copyWith(weightKg: weightKg) ??
+        UserPhysiology.fromWeight(weightKg);
+    if (parsed['physiology'] is Map) {
+      physiology = UserPhysiology.fromJson(
+        Map<String, dynamic>.from(parsed['physiology'] as Map),
+        fallbackWeightKg: weightKg,
+      ).copyWith(weightKg: weightKg);
+    }
 
     var model = fallbackModel;
     final rawModel = parsed['calib_model']?.toString();
@@ -66,6 +87,7 @@ class ValenceUserData {
       }
       return ValenceUserData(
         weightKg: weightKg,
+        physiology: physiology,
         calibrationModel: model,
         labResults: labs,
       );
@@ -114,6 +136,7 @@ class ValenceUserData {
 
     return ValenceUserData(
       weightKg: weightKg,
+      physiology: physiology,
       calibrationModel: model,
       labResults: labs,
     );
@@ -122,6 +145,7 @@ class ValenceUserData {
   static ValenceUserData? tryDecodeJsonString(
     String jsonStr, {
     double fallbackWeightKg = 60.0,
+    UserPhysiology? fallbackPhysiology,
     CalibrationModelType fallbackModel = CalibrationModelType.ratio,
   }) {
     final decoded = jsonDecode(jsonStr);
@@ -129,6 +153,7 @@ class ValenceUserData {
     return ValenceUserData.fromJson(
       Map<String, dynamic>.from(decoded),
       fallbackWeightKg: fallbackWeightKg,
+      fallbackPhysiology: fallbackPhysiology,
       fallbackModel: fallbackModel,
     );
   }

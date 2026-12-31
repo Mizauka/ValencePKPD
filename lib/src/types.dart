@@ -232,6 +232,34 @@ enum PdMode {
   }
 }
 
+/// Optional drug-level body-composition volume-of-distribution scaling mode
+/// (§30.12). Defaults to [auto] when omitted.
+enum BodyCompositionScalingMode {
+  auto('auto'),
+  totalWeight('total_weight'),
+  leanBodyMass('lean_body_mass'),
+  totalBodyWater('total_body_water'),
+  lipophilicComposite('lipophilic_composite');
+
+  const BodyCompositionScalingMode(this.id);
+  final String id;
+
+  static BodyCompositionScalingMode? tryFromId(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return null;
+    return switch (raw.trim().toLowerCase()) {
+      'auto' => BodyCompositionScalingMode.auto,
+      'total_weight' || 'totalweight' => BodyCompositionScalingMode.totalWeight,
+      'lean_body_mass' || 'leanbodymass' || 'lbm' || 'ffm' =>
+        BodyCompositionScalingMode.leanBodyMass,
+      'total_body_water' || 'totalbodywater' || 'hydrophilic' || 'tbw' =>
+        BodyCompositionScalingMode.totalBodyWater,
+      'lipophilic_composite' || 'lipophiliccomposite' || 'lipophilic' =>
+        BodyCompositionScalingMode.lipophilicComposite,
+      _ => null,
+    };
+  }
+}
+
 class DosageTiers {
   const DosageTiers({
     required this.unit,
@@ -498,6 +526,8 @@ class DrugRecord {
     this.routeDosageTiers,
     this.activeMetabolite,
     this.ddiWashoutH,
+    this.vdScalingMode,
+    this.logP,
     required this.source,
   });
 
@@ -532,6 +562,13 @@ class DrugRecord {
   /// e.g. 336 h (14 d) for irreversible MAOIs or multi-week washout for
   /// fluoxetine/norfluoxetine.
   final double? ddiWashoutH;
+
+  /// Optional explicit body-composition Vd scaling strategy (§30.12).
+  final BodyCompositionScalingMode? vdScalingMode;
+
+  /// Optional octanol-water partition coefficient (`logP`) metadata used to
+  /// derive adipose tissue partitioning when body composition is active (§30.12).
+  final double? logP;
   final DrugSource source;
 
   static DrugSource inferSource(String id) {
@@ -721,6 +758,38 @@ class DrugRecord {
       }
     }
 
+    BodyCompositionScalingMode? vdScalingMode;
+    if (raw.containsKey('vd_scaling_mode') && raw['vd_scaling_mode'] != null) {
+      final rawMode = raw['vd_scaling_mode'].toString().trim();
+      final parsedMode = BodyCompositionScalingMode.tryFromId(rawMode);
+      if (parsedMode != null) {
+        vdScalingMode = parsedMode;
+      } else if (strict && rawMode.isNotEmpty) {
+        throw FormatException(
+          'DrugRecord("$drugId") has unknown vd_scaling_mode: "$rawMode"',
+        );
+      }
+    }
+
+    double? logP;
+    if (raw.containsKey('log_p') && raw['log_p'] != null) {
+      final rawLogP = raw['log_p'];
+      if (rawLogP is num) {
+        final v = rawLogP.toDouble();
+        if (v.isFinite && v >= -6.0 && v <= 12.0) {
+          logP = v;
+        } else if (strict) {
+          throw FormatException(
+            'DrugRecord("$drugId") has out-of-range log_p: $rawLogP',
+          );
+        }
+      } else if (strict) {
+        throw FormatException(
+          'DrugRecord("$drugId") has non-numeric log_p: $rawLogP',
+        );
+      }
+    }
+
     return DrugRecord(
       drugId: drugId,
       name: name,
@@ -761,6 +830,8 @@ class DrugRecord {
         strict: strict,
       ),
       ddiWashoutH: ddiWashoutH,
+      vdScalingMode: vdScalingMode,
+      logP: logP,
       source:
           (raw['source'] == 'general' ||
               raw['source'] == 'hrt' ||
@@ -804,6 +875,8 @@ class DrugRecord {
     if (activeMetabolite != null)
       'active_metabolite': activeMetabolite!.toJson(),
     if (ddiWashoutH != null && ddiWashoutH! > 0) 'ddi_washout_h': ddiWashoutH,
+    if (vdScalingMode != null) 'vd_scaling_mode': vdScalingMode!.id,
+    if (logP != null && logP!.isFinite) 'log_p': logP,
   };
 }
 

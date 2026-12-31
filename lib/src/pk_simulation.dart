@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'calibration.dart';
 import 'pd/effect_curve.dart';
+import 'physiology.dart';
 import 'pk/depot.dart';
 import 'pk/math.dart';
 import 'pk/one_comp.dart';
@@ -17,19 +18,30 @@ String resolveDrugGroupId(DrugRecord drug) =>
 
 /// Pure, stateless, isolate-safe pharmacokinetic simulation kernel.
 ///
-/// Accepts plain immutable inputs ([doses], [drugsById], [weightKg]) and
-/// computes plasma concentration curves grouped by active moiety. Pass
-/// [onlyGroupIds] to recompute solely a dirty subset of substance groups
-/// without repeating work for untouched curves.
+/// Accepts plain immutable inputs ([doses], [drugsById], [weightKg], and
+/// optional [physiology] with height/BMI/body fat) and computes plasma
+/// concentration curves grouped by active moiety. Pass [onlyGroupIds] to
+/// recompute solely a dirty subset of substance groups without repeating work
+/// for untouched curves.
 List<SimulationOutput> simulatePk({
   required List<DoseRecord> doses,
   required Map<String, DrugRecord> drugsById,
-  required double weightKg,
+  double? weightKg,
+  UserPhysiology? physiology,
   bool excludeEffectDrugs = false,
   Set<String>? onlyGroupIds,
 }) {
-  if (doses.isEmpty || !weightKg.isFinite || weightKg <= 0) return const [];
+  final effectiveWeight = weightKg ?? physiology?.safeWeightKg ?? 0.0;
+  if (doses.isEmpty || !effectiveWeight.isFinite || effectiveWeight <= 0) {
+    return const [];
+  }
   if (onlyGroupIds != null && onlyGroupIds.isEmpty) return const [];
+
+  final effectivePhys = physiology != null
+      ? ((weightKg != null && (physiology.weightKg - weightKg).abs() > 1e-9)
+            ? physiology.copyWith(weightKg: effectiveWeight)
+            : physiology)
+      : UserPhysiology.fromWeight(effectiveWeight);
 
   final grouped = <String, List<({DoseRecord dose, DrugRecord drug})>>{};
   for (final dose in doses) {
@@ -48,7 +60,7 @@ List<SimulationOutput> simulatePk({
       groupId: key,
       items: grouped[key]!,
       drugsById: drugsById,
-      weightKg: weightKg,
+      physiology: effectivePhys,
     );
     if (out != null) results.add(out);
   }
@@ -147,6 +159,8 @@ DrugRecord _scaleDrugClearance(DrugRecord drug, double clMultiplier) {
     routeDosageTiers: drug.routeDosageTiers,
     activeMetabolite: drug.activeMetabolite,
     ddiWashoutH: drug.ddiWashoutH,
+    vdScalingMode: drug.vdScalingMode,
+    logP: drug.logP,
     source: drug.source,
   );
 }
@@ -158,19 +172,25 @@ DrugRecord _scaleDrugClearance(DrugRecord drug, double clMultiplier) {
 IndividualPkMapEstimate? estimateIndividualPkMap({
   required List<DoseRecord> doses,
   required Map<String, DrugRecord> drugsById,
-  required double weightKg,
+  double? weightKg,
+  UserPhysiology? physiology,
   required String groupId,
   required List<LabResult> labResults,
   IndividualPkMapParams params = kDefaultIndividualPkMapParams,
 }) {
-  if (doses.isEmpty || labResults.isEmpty || !weightKg.isFinite || weightKg <= 0) {
+  final effectiveWeight = weightKg ?? physiology?.safeWeightKg ?? 0.0;
+  if (doses.isEmpty ||
+      labResults.isEmpty ||
+      !effectiveWeight.isFinite ||
+      effectiveWeight <= 0) {
     return null;
   }
 
   final baselineList = simulatePk(
     doses: doses,
     drugsById: drugsById,
-    weightKg: weightKg,
+    weightKg: effectiveWeight,
+    physiology: physiology,
     onlyGroupIds: {groupId},
   );
   if (baselineList.isEmpty) return null;
@@ -216,7 +236,8 @@ IndividualPkMapEstimate? estimateIndividualPkMap({
     final out = simulatePk(
       doses: doses,
       drugsById: scaledDrugs,
-      weightKg: weightKg,
+      weightKg: effectiveWeight,
+      physiology: physiology,
       onlyGroupIds: {groupId},
     );
     cachedClMult = clMult;
@@ -508,11 +529,17 @@ List<double> _buildAdaptiveTimeGrid({
 double _estimateWidmarkClearanceHorizonH(
   List<DoseRecord> sortedDoses,
   double weightKg,
-  Map<String, double> parameters,
-) {
+  Map<String, double> parameters, {
+  double? widmarkROverride,
+}) {
   final safeWeight = math.max(1.0, weightKg > 0 ? weightKg : 60.0);
   final rawR = parameters['widmark_r'];
-  final widmarkR = (rawR != null && rawR > 0) ? rawR : 0.615;
+  final widmarkR =
+      (widmarkROverride != null &&
+          widmarkROverride.isFinite &&
+          widmarkROverride > 0)
+      ? widmarkROverride
+      : ((rawR != null && rawR > 0) ? rawR : 0.615);
   final vdDl = widmarkR * safeWeight * 10.0;
   final rawKa = parameters['ka'];
   final ka = (rawKa != null && rawKa > 0) ? rawKa : 2.5;
@@ -546,9 +573,10 @@ SimulationOutput? _simulateGroup({
   required String groupId,
   required List<({DoseRecord dose, DrugRecord drug})> items,
   required Map<String, DrugRecord> drugsById,
-  required double weightKg,
+  required UserPhysiology physiology,
 }) {
   if (items.isEmpty) return null;
+  final weightKg = physiology.safeWeightKg;
 
   final activeItems = items
       .where(
@@ -586,11 +614,16 @@ SimulationOutput? _simulateGroup({
     if (widmarkDoses.isEmpty) return null;
     widmarkDoses.sort((a, b) => a.timestamp.compareTo(b.timestamp));
 
+    final rawR = parent.parameters['widmark_r'];
+    final baseR = (rawR != null && rawR > 0) ? rawR : 0.615;
+    final effectiveWidmarkR = physiology.effectiveWidmarkR(baseR: baseR);
+
     final startTime = widmarkDoses.first.timestamp - 6.0;
     final clearanceTailH = _estimateWidmarkClearanceHorizonH(
       widmarkDoses,
       weightKg,
       parent.parameters,
+      widmarkROverride: effectiveWidmarkR,
     );
     final endTime = widmarkDoses.last.timestamp + clearanceTailH;
     final timeH = _buildAdaptiveTimeGrid(
@@ -611,6 +644,7 @@ SimulationOutput? _simulateGroup({
       widmarkDoses,
       weightKg,
       parent.parameters,
+      widmarkROverride: effectiveWidmarkR,
     );
     return SimulationOutput(
       timeH: timeH,
@@ -623,11 +657,13 @@ SimulationOutput? _simulateGroup({
     );
   }
 
+  final parentBodyComp = resolveDrugBodyCompositionProfile(parent);
+  final effectiveVdWeightKg = physiology.effectiveVdWeightKg(parentBodyComp);
   final vdPerKg =
       parent.parameters['volume_of_distribution'] ??
       activeItems.first.drug.parameters['volume_of_distribution'] ??
       1.0;
-  final vdMl = vdPerKg * weightKg * 1000.0;
+  final vdMl = vdPerKg * effectiveVdWeightKg * 1000.0;
   if (vdMl <= 0) return null;
 
   final patchWearMap = pairPatchRemovals(
@@ -672,9 +708,11 @@ SimulationOutput? _simulateGroup({
       drug.drugId,
       () => _computeMolarFactor(drug, drugsById),
     );
-    final alloFactor = drug.allometricWeight
-        ? allometricClearanceFactor(weightKg)
-        : 1.0;
+    final drugBodyComp = resolveDrugBodyCompositionProfile(drug);
+    final alloFactor = physiology.effectiveEliminationRateFactor(
+      drugBodyComp,
+      allometricWeight: drug.allometricWeight,
+    );
 
     final built = _buildDoseKernel(
       drug,
@@ -683,7 +721,7 @@ SimulationOutput? _simulateGroup({
       ex,
       wearH,
       alloFactor,
-      weightKg,
+      effectiveVdWeightKg,
     );
     kernelCache[cacheKey] = built;
     return built;
@@ -698,9 +736,11 @@ SimulationOutput? _simulateGroup({
       drug.drugId,
       () => _computeMolarFactor(drug, drugsById),
     );
-    final alloFactor = drug.allometricWeight
-        ? allometricClearanceFactor(weightKg)
-        : 1.0;
+    final drugBodyComp = resolveDrugBodyCompositionProfile(drug);
+    final alloFactor = physiology.effectiveEliminationRateFactor(
+      drugBodyComp,
+      allometricWeight: drug.allometricWeight,
+    );
     final built = _buildActiveMetaboliteKernel(
       drug: drug,
       route: route,
