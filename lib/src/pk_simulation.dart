@@ -60,6 +60,7 @@ CalibrationBand? computeCalibrationBand({
   required CalibrationModelType model,
   required SimulationOutput sim,
   required List<LabResult> labResults,
+  OUKalmanParams? ouParams,
 }) {
   if (sim.timeH.isEmpty || labResults.isEmpty) return null;
 
@@ -78,6 +79,183 @@ CalibrationBand? computeCalibrationBand({
     matchingLabs,
     sim.displayUnit,
     sim.molecularWeight,
+    ouParams: ouParams,
+  );
+}
+
+Map<String, double> _scaleClearanceParamMap(
+  Map<String, double> params,
+  double clMultiplier,
+) {
+  final out = Map<String, double>.from(params);
+  final hl = out['half_life'];
+  if (hl != null && hl > 0) {
+    out['half_life'] = hl / clMultiplier;
+  }
+  final kClear = out['k_clear'];
+  if (kClear != null && kClear > 0) {
+    out['k_clear'] = kClear * clMultiplier;
+  }
+  final k3 = out['k3'];
+  if (k3 != null && k3 > 0) {
+    out['k3'] = k3 * clMultiplier;
+  }
+  final k10 = out['k10'];
+  if (k10 != null && k10 > 0) {
+    out['k10'] = k10 * clMultiplier;
+  } else {
+    final beta = out['beta'];
+    if (beta != null && beta > 0) {
+      out['beta'] = beta * clMultiplier;
+    }
+  }
+  return out;
+}
+
+DrugRecord _scaleDrugClearance(DrugRecord drug, double clMultiplier) {
+  final scaledRouteParams = drug.routeParams == null
+      ? null
+      : {
+          for (final entry in drug.routeParams!.entries)
+            entry.key: _scaleClearanceParamMap(entry.value, clMultiplier),
+        };
+  return DrugRecord(
+    drugId: drug.drugId,
+    name: drug.name,
+    zhName: drug.zhName,
+    aliases: drug.aliases,
+    tags: drug.tags,
+    category: drug.category,
+    ddiClass: drug.ddiClass,
+    pdMode: drug.pdMode,
+    journalGroup: drug.journalGroup,
+    generalGroup: drug.generalGroup,
+    modelType: drug.modelType,
+    groupId: drug.groupId,
+    doseUnit: drug.doseUnit,
+    routes: drug.routes,
+    displayUnit: drug.displayUnit,
+    molecularWeight: drug.molecularWeight,
+    depotModel: drug.depotModel,
+    allometricWeight: drug.allometricWeight,
+    trackedOnly: drug.trackedOnly,
+    estimatedPk: drug.estimatedPk,
+    parameters: _scaleClearanceParamMap(drug.parameters, clMultiplier),
+    routeParams: scaledRouteParams,
+    durationPhases: drug.durationPhases,
+    dosageTiers: drug.dosageTiers,
+    routeDosageTiers: drug.routeDosageTiers,
+    source: drug.source,
+  );
+}
+
+/// Estimates individual clearance (`CL_i`) and bioavailability/volume scale
+/// (`F_i/V_i`) via Bayesian MAP against multi-point [labResults] for a single
+/// substance [groupId], returning the posterior multipliers and the resulting
+/// individual-calibrated [SimulationOutput].
+IndividualPkMapEstimate? estimateIndividualPkMap({
+  required List<DoseRecord> doses,
+  required Map<String, DrugRecord> drugsById,
+  required double weightKg,
+  required String groupId,
+  required List<LabResult> labResults,
+  IndividualPkMapParams params = kDefaultIndividualPkMapParams,
+}) {
+  if (doses.isEmpty || labResults.isEmpty || !weightKg.isFinite || weightKg <= 0) {
+    return null;
+  }
+
+  final baselineList = simulatePk(
+    doses: doses,
+    drugsById: drugsById,
+    weightKg: weightKg,
+    onlyGroupIds: {groupId},
+  );
+  if (baselineList.isEmpty) return null;
+  final baseline = baselineList.first;
+  if (baseline.timeH.isEmpty) return null;
+
+  final tMin = baseline.timeH.first;
+  final tMax = baseline.timeH.last;
+  final observations = <(double, double)>[];
+  for (final lab in labResults) {
+    if (lab.groupId.isNotEmpty) {
+      final target = lab.groupId.trim().toLowerCase();
+      if (target != baseline.drugName.toLowerCase() &&
+          target != baseline.groupId.toLowerCase()) {
+        continue;
+      }
+    }
+    if (lab.timeH < tMin || lab.timeH > tMax) continue;
+    final obs = convertConcentration(
+      lab.concValue,
+      lab.unit,
+      baseline.displayUnit,
+      baseline.molecularWeight,
+    );
+    if (!obs.isFinite || obs <= 0) continue;
+    observations.add((lab.timeH, obs));
+  }
+  if (observations.isEmpty) return null;
+
+  double? cachedClMult;
+  SimulationOutput? cachedSim;
+
+  SimulationOutput? runScaled(double clMult) {
+    if (cachedClMult != null && (cachedClMult! - clMult).abs() < 1e-12) {
+      return cachedSim;
+    }
+    final scaledDrugs = <String, DrugRecord>{
+      for (final entry in drugsById.entries)
+        entry.key: resolveDrugGroupId(entry.value) == groupId
+            ? _scaleDrugClearance(entry.value, clMult)
+            : entry.value,
+    };
+    final out = simulatePk(
+      doses: doses,
+      drugsById: scaledDrugs,
+      weightKg: weightKg,
+      onlyGroupIds: {groupId},
+    );
+    cachedClMult = clMult;
+    cachedSim = out.isEmpty ? null : out.first;
+    return cachedSim;
+  }
+
+  final fit = fitIndividualPkMap(
+    observations: observations,
+    params: params,
+    predictConc: (clMult, timeH) {
+      final sim = runScaled(clMult);
+      if (sim == null) return null;
+      return interpolateConcentration(sim.timeH, sim.concentrations, timeH);
+    },
+  );
+  if (fit == null) return null;
+
+  final bestSim = runScaled(fit.clMultiplier);
+  if (bestSim == null) return fit;
+
+  final calibratedConc = [
+    for (final c in bestSim.concentrations)
+      c > 0 && c.isFinite ? c * fit.fvMultiplier : 0.0,
+  ];
+  return IndividualPkMapEstimate(
+    clMultiplier: fit.clMultiplier,
+    fvMultiplier: fit.fvMultiplier,
+    etaCl: fit.etaCl,
+    etaFv: fit.etaFv,
+    usedObsCount: fit.usedObsCount,
+    objectiveValue: fit.objectiveValue,
+    calibratedOutput: SimulationOutput(
+      timeH: bestSim.timeH,
+      concentrations: calibratedConc,
+      drugName: bestSim.drugName,
+      zhName: bestSim.zhName,
+      groupId: bestSim.groupId,
+      displayUnit: bestSim.displayUnit,
+      molecularWeight: bestSim.molecularWeight,
+    ),
   );
 }
 
