@@ -428,6 +428,21 @@ _buildDoseKernel(
     final safeWear = wearH > 0
         ? wearH
         : (mergedParams['default_wear_h'] ?? 84.0);
+    final isPellet = route == 'pellet';
+    final explicitRouteBio = routeOverride?['bioavailability'];
+    final rawKSkin = mergedParams['k_skin'];
+    final rawSkinHl = mergedParams['skin_depot_half_life'];
+    final effectiveKSkin = (rawKSkin != null && rawKSkin.isFinite && rawKSkin >= 0)
+        ? rawKSkin
+        : ((rawSkinHl != null && rawSkinHl.isFinite && rawSkinHl > 0)
+              ? math.ln2 / rawSkinHl
+              : (isPellet ? 0.0 : kDefaultPatchKSkin));
+    final minTailRate = [
+      k3,
+      if (effectiveKSkin > 0) effectiveKSkin,
+      if (mergedParams['patch_k1'] != null && mergedParams['patch_k1']! > 0)
+        mergedParams['patch_k1']!,
+    ].reduce(math.min);
     return (
       evalAmount: (tau, doseMg) => patchOrPelletAmount(
         tau,
@@ -437,10 +452,10 @@ _buildDoseKernel(
         safeWear,
         rateUgDay,
         k3,
+        routeBioavailability: explicitRouteBio,
+        isPellet: isPellet,
       ),
-      maxTau:
-          safeWear +
-          horizonFromRate(math.min(k3, mergedParams['patch_k1'] ?? k3), 72.0),
+      maxTau: safeWear + horizonFromRate(minTailRate, 72.0),
     );
   }
 
