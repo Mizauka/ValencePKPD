@@ -422,6 +422,15 @@ const Map<String, double> _kClassSedationWeight = {
   'sedating_antidepressant': 0.45,
   'sedating_antihistamine': 0.40,
   'mood_stabilizer_anticonvulsant': 0.30,
+  'z_drug': 0.80,
+  'gaba_b_agonist': 0.65,
+  'muscle_relaxant': 0.45,
+  'enzyme_inducing_anticonvulsant': 0.30,
+  'snri': 0.25,
+  'hypotensive_agent': 0.25,
+  'anticholinergic_agent': 0.35,
+  'qt_prolonging': 0.10,
+  'cyp_inhibitor': 0.10,
 };
 
 const Set<String> _kAggregatableMechanisms = {

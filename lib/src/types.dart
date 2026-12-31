@@ -397,6 +397,9 @@ class DosageTiers {
     required this.strong,
     required this.danger,
     this.maxDaily,
+    this.scope = 'single',
+    this.maxSingle,
+    this.dangerSingle,
     this.source,
     this.estimated = false,
   });
@@ -407,6 +410,10 @@ class DosageTiers {
   final double strong;
   final double danger;
   final double? maxDaily;
+  /// 'single' (per-dose tiers) or 'daily' (tiers are daily totals).
+  final String scope;
+  final double? maxSingle;
+  final double? dangerSingle;
   final String? source;
   final bool estimated;
 
@@ -435,6 +442,8 @@ class DosageTiers {
     final rawUnit = json['unit']?.toString().trim() ?? '';
     final maxDaily = (json['max_daily'] as num?)?.toDouble();
     final rawSource = json['source']?.toString().trim();
+    final maxSingle = (json['max_single'] as num?)?.toDouble();
+    final dangerSingle = (json['danger_single'] as num?)?.toDouble();
     return DosageTiers(
       unit: rawUnit.isNotEmpty ? rawUnit : fallbackUnit,
       light: light,
@@ -444,6 +453,14 @@ class DosageTiers {
       maxDaily: (maxDaily != null && maxDaily.isFinite && maxDaily > 0)
           ? maxDaily
           : null,
+      scope: json['scope'] == 'daily' ? 'daily' : 'single',
+      maxSingle: (maxSingle != null && maxSingle.isFinite && maxSingle > 0)
+          ? maxSingle
+          : null,
+      dangerSingle:
+          (dangerSingle != null && dangerSingle.isFinite && dangerSingle > 0)
+              ? dangerSingle
+              : null,
       source: (rawSource != null && rawSource.isNotEmpty) ? rawSource : null,
       estimated: json['estimated'] == true,
     );
@@ -456,6 +473,9 @@ class DosageTiers {
     'strong': strong,
     'danger': danger,
     if (maxDaily != null) 'max_daily': maxDaily,
+    if (scope != 'single') 'scope': scope,
+    if (maxSingle != null) 'max_single': maxSingle,
+    if (dangerSingle != null) 'danger_single': dangerSingle,
     if (source != null && source!.isNotEmpty) 'source': source,
     if (estimated) 'estimated': true,
   };
