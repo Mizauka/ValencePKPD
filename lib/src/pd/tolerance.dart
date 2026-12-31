@@ -859,6 +859,47 @@ double _evalStimulusAt({
   return (1.0 - survival).clamp(0.0, 1.0);
 }
 
+/// Fixed biological receptor-pool recovery half-lives (days) decoupled from
+/// individual drug PK elimination half-lives.
+///
+/// Using an intrinsic pool turnover rate prevents future doses from
+/// retroactively altering past tolerance trajectories and avoids double-counting
+/// long PK half-lives (already reflected in sustained receptor drive `S(t)`).
+const Map<String, double> _kPoolRecoveryHalfDays = {
+  'dissociatives': 5.0,
+  'antipsychotics': 5.0,
+  'benzodiazepines': 5.5,
+  'gabapentinoids': 3.5,
+  'opioids': 4.0,
+  'psychedelics': 5.0,
+  'empathogens': 14.0,
+  'xanthines': 3.0,
+  'nicotinics': 3.0,
+  'gabaergics': 5.0,
+  'cannabinoids': 5.0,
+  'stimulants': 4.5,
+  'antidepressants': 7.0,
+  'deliriants': 4.0,
+};
+
+/// Partial bidirectional cross-tolerance drive weights between distinct
+/// cross-tolerance pools sharing overlapping receptor mechanisms (e.g. ethanol
+/// and benzodiazepines acting as positive allosteric modulators on GABA_A).
+const Map<String, Map<String, double>> _kPartialCrossToleranceWeights = {
+  'benzodiazepines': {'gabaergics': 0.45},
+  'gabaergics': {'benzodiazepines': 0.45},
+};
+
+double _resolveCausalPoolKRec(String? crossGroup, ToleranceProfile fallback) {
+  if (crossGroup != null && crossGroup.isNotEmpty) {
+    final poolHalfDays = _kPoolRecoveryHalfDays[crossGroup];
+    if (poolHalfDays != null && poolHalfDays > 0) {
+      return math.ln2 / (poolHalfDays * 24.0);
+    }
+  }
+  return fallback.kRec;
+}
+
 List<double> _buildOdeGrid({
   required double startH,
   required double endH,
@@ -873,10 +914,24 @@ List<double> _buildOdeGrid({
   }
   points.add(endH);
 
-  // Inject dose anchor points + short post-dose peaks (+0.5h, +2h, +5h) so
-  // acute peaks are captured accurately even on 6-month windows.
+  // Inject dose anchor points + fixed local post-dose offsets so acute peaks
+  // and washout curves remain accurate and stable across multi-month spans.
+  const localOffsets = [
+    0.0,
+    0.5,
+    1.0,
+    2.0,
+    4.0,
+    6.0,
+    10.0,
+    16.0,
+    24.0,
+    36.0,
+    48.0,
+    72.0,
+  ];
   for (final a in anchorTimes) {
-    for (final off in const [0.0, 0.5, 2.0, 5.0]) {
+    for (final off in localOffsets) {
       final t = a + off;
       if (t >= startH && t <= endH) points.add(t);
     }
@@ -960,7 +1015,7 @@ List<SubstanceToleranceState> computeToleranceStates({
 
   final simStartH = earliestH - 1.0;
   final simEndH = math.max(
-    math.max(referenceTimeH + 24.0, latestH + maxZeroH),
+    math.max(referenceTimeH + maxZeroH, latestH + maxZeroH),
     windowEndH ?? 0.0,
   );
   final anchorTimes = <double>[
@@ -977,12 +1032,10 @@ List<SubstanceToleranceState> computeToleranceStates({
   // Pre-evaluate dimensionless normalized drive u_j(t) = (C_j / EC50_j)^n for
   // every tracked drug so drugs in the same cross-tolerance target group share
   // ONE unified receptor pool R_target(t) via competitive occupancy:
-  //   U_group(t) = Σ u_j(t),  S_group(t) = U_group(t) / (1 + U_group(t))
+  //   U_group(t) = Σ w_j * u_j(t),  S_group(t) = U_group(t) / (1 + U_group(t))
   final ownDrive = <String, List<double>>{};
-  final ownExposure = <String, double>{};
   for (final entry in buckets.values) {
     final uVals = List<double>.filled(grid.length, 0.0);
-    var exposure = 0.0;
     for (var i = 0; i < grid.length; i++) {
       final t = grid[i];
       double u;
@@ -1010,12 +1063,8 @@ List<SubstanceToleranceState> computeToleranceStates({
         u = s > 1e-9 ? s / (1.0 - s) : 0.0;
       }
       uVals[i] = u;
-      if (i > 0) {
-        exposure += 0.5 * (uVals[i - 1] + u) * (grid[i] - grid[i - 1]);
-      }
     }
     ownDrive[entry.drug.drugId] = uVals;
-    ownExposure[entry.drug.drugId] = exposure;
   }
 
   // Group drug IDs by cross-tolerance class
@@ -1027,61 +1076,50 @@ List<SubstanceToleranceState> computeToleranceStates({
     }
   }
 
-  // Integrate ONE shared receptor ODE per cross-tolerance target group so
-  // co-dosed same-target drugs (e.g. Clonazepam + Alprazolam in GABA/BZD)
-  // share the exact same R_group(t) trajectory.
+  // Integrate ONE shared causal receptor ODE per cross-tolerance target group
+  // using the pool's fixed biological receptor turnover constant `effKRec` and
+  // instantaneous active drive weights (including partial cross-pool coupling
+  // such as alcohol <-> benzodiazepines on GABA_A).
   ({List<double> rVals, List<double> tVals, double peakTol, double effKRec})
-  integratePool(List<String> memberIds) {
+  integratePool(
+    List<({String drugId, double weight})> contributors,
+    double effKRec,
+  ) {
     final rVals = List<double>.filled(grid.length, 1.0);
     final tVals = List<double>.filled(grid.length, 0.0);
 
-    var weightedKRec = 0.0;
-    var totalExp = 0.0;
-    var fallbackKDown = 0.0;
-    for (final id in memberIds) {
-      final b = buckets[id]!;
-      final exp = math.max(1e-6, ownExposure[id] ?? 0.0);
-      weightedKRec += exp * b.profile.kRec;
-      totalExp += exp;
-      fallbackKDown += b.profile.kDown;
-    }
-    final effKRec = totalExp > 0
-        ? weightedKRec / totalExp
-        : buckets[memberIds.first]!.profile.kRec;
-    fallbackKDown /= memberIds.length;
-
-    double evalPoolS(int idx) {
-      var sumU = 0.0;
-      for (final id in memberIds) {
-        sumU += ownDrive[id]![idx];
-      }
-      return sumU > 1e-9 ? (sumU / (1.0 + sumU)).clamp(0.0, 1.0) : 0.0;
-    }
-
-    double evalPoolKDown(int idx) {
-      if (memberIds.length == 1) return buckets[memberIds.first]!.profile.kDown;
+    ({double sumU, double weightedDown}) evalDriveAt(int idx) {
       var sumU = 0.0;
       var weightedDown = 0.0;
-      for (final id in memberIds) {
-        final u = ownDrive[id]![idx];
-        sumU += u;
-        weightedDown += u * buckets[id]!.profile.kDown;
+      for (final c in contributors) {
+        final u = ownDrive[c.drugId]![idx] * c.weight;
+        if (u > 0) {
+          sumU += u;
+          weightedDown += u * buckets[c.drugId]!.profile.kDown;
+        }
       }
-      return sumU > 1e-9 ? weightedDown / sumU : fallbackKDown;
+      return (sumU: sumU, weightedDown: weightedDown);
     }
 
     var curR = 1.0;
     var peakTol = 0.0;
-    var prevS = evalPoolS(0);
-    var prevKDown = evalPoolKDown(0);
+    var prev = evalDriveAt(0);
+    var prevS = prev.sumU > 1e-9
+        ? (prev.sumU / (1.0 + prev.sumU)).clamp(0.0, 1.0)
+        : 0.0;
 
     for (var i = 1; i < grid.length; i++) {
       final dt = grid[i] - grid[i - 1];
-      final curS = evalPoolS(i);
-      final curKDown = evalPoolKDown(i);
+      final cur = evalDriveAt(i);
+      final curS = cur.sumU > 1e-9
+          ? (cur.sumU / (1.0 + cur.sumU)).clamp(0.0, 1.0)
+          : 0.0;
       if (dt > 0) {
         final sMid = 0.5 * (prevS + curS);
-        final kDownMid = 0.5 * (prevKDown + curKDown);
+        final uMid = 0.5 * (prev.sumU + cur.sumU);
+        final kDownMid = uMid > 1e-12
+            ? 0.5 * (prev.weightedDown + cur.weightedDown) / uMid
+            : 0.0;
         final lambda = effKRec + kDownMid * sMid;
         final rInf = lambda > 1e-12 ? (effKRec / lambda) : 1.0;
         curR = (rInf + (curR - rInf) * math.exp(-lambda * dt)).clamp(0.05, 1.0);
@@ -1090,8 +1128,8 @@ List<SubstanceToleranceState> computeToleranceStates({
       final tol = (1.0 - curR).clamp(0.0, 1.0);
       tVals[i] = tol;
       if (tol > peakTol) peakTol = tol;
+      prev = cur;
       prevS = curS;
-      prevKDown = curKDown;
     }
 
     return (rVals: rVals, tVals: tVals, peakTol: peakTol, effKRec: effKRec);
@@ -1108,9 +1146,102 @@ List<SubstanceToleranceState> computeToleranceStates({
         })
       >{};
   for (final gEntry in byCrossGroup.entries) {
-    if (gEntry.value.length >= 2) {
-      sharedGroupPools[gEntry.key] = integratePool(gEntry.value);
+    final groupKey = gEntry.key;
+    final contributors = <({String drugId, double weight})>[
+      for (final id in gEntry.value) (drugId: id, weight: 1.0),
+    ];
+    final partialMap = _kPartialCrossToleranceWeights[groupKey];
+    if (partialMap != null) {
+      for (final pEntry in partialMap.entries) {
+        final peerIds = byCrossGroup[pEntry.key];
+        if (peerIds == null) continue;
+        for (final peerId in peerIds) {
+          contributors.add((drugId: peerId, weight: pEntry.value));
+        }
+      }
     }
+    final effKRec = _resolveCausalPoolKRec(
+      groupKey,
+      buckets[gEntry.value.first]!.profile,
+    );
+    sharedGroupPools[groupKey] = integratePool(contributors, effKRec);
+  }
+
+  /// Searches forward along the integrated tolerance curve [tVals] after
+  /// [referenceTimeH] for threshold crossings (`0.5 * currentTol` and `0.02`),
+  /// falling back to analytical exponential tail extrapolation only past
+  /// `grid.last`.
+  ({double? halfTimeH, double? zeroTimeH}) scanWashoutEtas({
+    required double currentTol,
+    required List<double> tVals,
+    required double effKRec,
+  }) {
+    if (currentTol <= 0.02 || grid.isEmpty || tVals.length != grid.length) {
+      return (halfTimeH: null, zeroTimeH: null);
+    }
+
+    const zeroThreshold = 0.02;
+    final halfThreshold = currentTol * 0.5;
+    final seekHalf = currentTol > 0.04;
+
+    double? tHalf;
+    double? tZero;
+
+    // Locate first grid index strictly after referenceTimeH.
+    var idx = 0;
+    while (idx < grid.length && grid[idx] <= referenceTimeH) {
+      idx++;
+    }
+
+    var prevT = referenceTimeH;
+    var prevVal = currentTol;
+
+    for (var i = idx; i < grid.length; i++) {
+      final t = grid[i];
+      final val = tVals[i];
+
+      if (seekHalf &&
+          tHalf == null &&
+          val <= halfThreshold &&
+          prevVal > halfThreshold) {
+        final denom = prevVal - val;
+        final frac = denom > 1e-12
+            ? ((prevVal - halfThreshold) / denom).clamp(0.0, 1.0)
+            : 1.0;
+        tHalf = prevT + frac * (t - prevT);
+      }
+
+      if (tZero == null && val <= zeroThreshold && prevVal > zeroThreshold) {
+        final denom = prevVal - val;
+        final frac = denom > 1e-12
+            ? ((prevVal - zeroThreshold) / denom).clamp(0.0, 1.0)
+            : 1.0;
+        tZero = prevT + frac * (t - prevT);
+      }
+
+      prevT = t;
+      prevVal = val;
+      if (tZero != null && (!seekHalf || tHalf != null)) break;
+    }
+
+    // Analytical exponential extrapolation strictly beyond simEndH when the
+    // curve has not yet crossed the threshold inside the integrated window.
+    final tailT = math.max(referenceTimeH, grid.last);
+    final tailTol = grid.last >= referenceTimeH ? tVals.last : currentTol;
+    if (effKRec > 1e-12) {
+      if (seekHalf && tHalf == null && tailTol > halfThreshold) {
+        tHalf = tailT + math.log(tailTol / halfThreshold) / effKRec;
+      }
+      if (tZero == null && tailTol > zeroThreshold) {
+        tZero = tailT + math.log(tailTol / zeroThreshold) / effKRec;
+      }
+    }
+
+    double? estHalf;
+    if (seekHalf && tHalf != null && tZero != null && tZero - tHalf >= 12.0) {
+      estHalf = tHalf;
+    }
+    return (halfTimeH: estHalf, zeroTimeH: tZero);
   }
 
   final out = <SubstanceToleranceState>[];
@@ -1148,15 +1279,26 @@ List<SubstanceToleranceState> computeToleranceStates({
 
     // 2. Shared target receptor downregulation ODE R(t)
     final crossGroup = profile.crossToleranceGroup;
-    final crossPeers =
-        crossGroup != null && byCrossGroup.containsKey(crossGroup)
-        ? byCrossGroup[crossGroup]!.where((id) => id != drug.drugId).toList()
-        : const <String>[];
+    final crossPeers = <String>[
+      if (crossGroup != null && byCrossGroup.containsKey(crossGroup))
+        for (final id in byCrossGroup[crossGroup]!)
+          if (id != drug.drugId) id,
+      if (crossGroup != null &&
+          _kPartialCrossToleranceWeights.containsKey(crossGroup))
+        for (final peerGroup
+            in _kPartialCrossToleranceWeights[crossGroup]!.keys)
+          if (byCrossGroup.containsKey(peerGroup))
+            for (final id in byCrossGroup[peerGroup]!)
+              if (id != drug.drugId) id,
+    ];
 
     final pool =
         (crossGroup != null && sharedGroupPools.containsKey(crossGroup))
         ? sharedGroupPools[crossGroup]!
-        : integratePool([drug.drugId]);
+        : integratePool(
+            [(drugId: drug.drugId, weight: 1.0)],
+            _resolveCausalPoolKRec(crossGroup, profile),
+          );
     final rVals = pool.rVals;
     final tVals = pool.tVals;
     final peakTol = pool.peakTol;
@@ -1198,21 +1340,19 @@ List<SubstanceToleranceState> computeToleranceStates({
 
     final currentTol = tmpState.interpolateTolerance(referenceTimeH);
 
-    // Exact washout ETA predictions under S = 0 exponential recovery.
-    // Baseline threshold matches `isActive` (`currentTolerance <= 0.02`),
-    // avoiding the low-tolerance `0.10 / 0.05 == 2.0` half/zero date collision.
-    double? estHalf;
-    double? estZero;
-    if (currentTol > 0.02) {
-      final tHalf = referenceTimeH + math.ln2 / effKRec;
-      final tZero = referenceTimeH + math.log(currentTol / 0.02) / effKRec;
-      estZero = tZero;
-      if (currentTol > 0.04 && tZero - tHalf >= 12.0) {
-        estHalf = tHalf;
-      }
-    }
+    // Washout ETA predictions scanned directly from the forward-integrated
+    // tolerance curve (capturing residual long-half-life PK before recovery),
+    // with analytical exponential fallback strictly past simEndH.
+    final etas = scanWashoutEtas(
+      currentTol: currentTol,
+      tVals: tVals,
+      effKRec: effKRec,
+    );
+    final estHalf = etas.halfTimeH;
+    final estZero = etas.zeroTimeH;
 
     final crossNames = <String>[];
+    final seenNames = <String>{};
     for (final peerId in crossPeers) {
       final peerBucket = buckets[peerId];
       if (peerBucket == null) continue;
@@ -1224,7 +1364,10 @@ List<SubstanceToleranceState> computeToleranceStates({
       );
       if (peerRecent) {
         final pd = peerBucket.drug;
-        crossNames.add(pd.zhName?.isNotEmpty == true ? pd.zhName! : pd.name);
+        final label = pd.zhName?.isNotEmpty == true ? pd.zhName! : pd.name;
+        if (seenNames.add(label)) {
+          crossNames.add(label);
+        }
       }
     }
 
