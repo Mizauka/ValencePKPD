@@ -691,11 +691,28 @@ EffectSeries? _matchEffectSeries(
   return null;
 }
 
-/// Estimates baseline naive `EC50` in [pk]'s display units by computing the
-/// analytical single-dose peak concentration of a standard `common` dose.
+/// Fixed reference adult body weight (kg) used when converting a population
+/// `common` dose (e.g. `mg`, `µg`, `g`) into a plasma reference `EC50`.
 ///
-/// Using an intrinsic drug + body-weight `EC50` guarantees that:
-/// - A single common dose peaks near `E = 50%` (Hill definition of `EC50`)
+/// Using a fixed reference weight prevents body weight from cancelling out
+/// in `C(t) / EC50` when the user logs an absolute mass dose: lighter patients
+/// reach higher `C(t)` against the same receptor `EC50` than heavier patients.
+const double kEc50ReferenceWeightKg = 70.0;
+
+bool _isWeightNormalizedDoseUnit(String unit) {
+  final u = unit.trim().toLowerCase().replaceAll('μ', 'µ');
+  return u.endsWith('/kg');
+}
+
+/// Estimates baseline naive `EC50` in [pk]'s display units by computing the
+/// analytical single-dose peak concentration of a standard `common` dose for
+/// a 70 kg reference adult.
+///
+/// Using a fixed plasma concentration `EC50` guarantees that:
+/// - A single common dose at the 70 kg reference weight peaks near `E = 50%`
+/// - Absolute mass doses (`mg`/`g`) produce stronger `C(t) / EC50` in lighter
+///   individuals and weaker `C(t) / EC50` in heavier individuals (no weight
+///   cancellation)
 /// - `EC50` stays invariant regardless of how large or stacked the user's doses are
 /// - Both the receptor downregulation ODE and the subjective effect Hill curve
 ///   share the exact same concentration reference scale.
@@ -718,17 +735,20 @@ double estimateSubstanceEc50({
   if (commonAmt > 0 && weightKg > 0) {
     final displayUnit = pk.displayUnit.isNotEmpty ? pk.displayUnit : 'mg/L';
     final density = drug.parameters['density_g_per_ml'] ?? 1.0;
+    final refWeightKg = _isWeightNormalizedDoseUnit(commonUnit)
+        ? weightKg
+        : kEc50ReferenceWeightKg;
     final commonMg = doseToMg(
       commonAmt,
       commonUnit,
       densityGPerMl: density,
-      weightKg: weightKg,
+      weightKg: refWeightKg,
     );
     double estDisplay;
     if (drug.modelType == ModelType.widmarkBac) {
       final rawR = drug.parameters['widmark_r'];
       final widmarkR = (rawR != null && rawR > 0) ? rawR : 0.615;
-      final vdDl = widmarkR * weightKg * 10.0;
+      final vdDl = widmarkR * refWeightKg * 10.0;
       final estMgDl = vdDl > 0 ? (0.88 * commonMg / vdDl) : 50.0;
       estDisplay = convertConcentration(
         estMgDl,
@@ -741,13 +761,19 @@ double estimateSubstanceEc50({
           drug.parameters['volume_of_distribution'] ??
           drug.parameters['vd_per_kg'] ??
           1.0;
-      final vdMl = vd * weightKg * 1000.0;
-      final f = drug.parameters['bioavailability'] ?? 0.85;
-      final ka = drug.parameters['ka'] ?? 1.5;
+      final vdMl = vd * refWeightKg * 1000.0;
+      final rawBio = drug.parameters['bioavailability'];
+      final f = (rawBio != null && rawBio.isFinite && rawBio > 0)
+          ? rawBio
+          : 0.85;
+      final rawKa = drug.parameters['ka'];
+      final ka = (rawKa != null && rawKa.isFinite && rawKa > 0) ? rawKa : 1.5;
       final hl = drug.parameters['half_life'];
-      final ke =
-          drug.parameters['k_clear'] ??
-          ((hl != null && hl > 0) ? math.ln2 / hl : 0.12);
+      final rawKc = drug.parameters['k_clear'];
+      // Match one_comp.dart priority: half_life takes precedence over k_clear.
+      final ke = (hl != null && hl.isFinite && hl > 0)
+          ? math.ln2 / hl
+          : ((rawKc != null && rawKc.isFinite && rawKc > 0) ? rawKc : 0.12);
       double peakFrac = 0.85;
       if (ka > 0 && ke > 0) {
         if ((ka - ke).abs() > 1e-4) {
