@@ -64,8 +64,9 @@ class EffectEndpointParams {
   final double tauAdaptiveH;
 }
 
-/// Literature-anchored 3-timescale log-shift tolerance parameters for one
-/// [ToleranceReceptorClass].
+/// Heuristic 3-timescale log-shift tolerance parameters for one
+/// [ToleranceReceptorClass] (adapted from Piru `0cbcb99` `ReceptorClasses.swift`
+/// under GPL-3.0; qualitative time-course defaults rather than clinical dosing rules).
 class LayeredClassParams {
   const LayeredClassParams({
     required this.receptorClass,
@@ -185,51 +186,58 @@ double layeredResponseFraction({
   return (1.0 / (oRep + s * (1.0 - oRep))).clamp(0.01, 1.0);
 }
 
-/// Curated literature-anchored class parameter table (adapted from Piru
-/// `ReceptorClasses.swift` under GPL-3.0).
+/// Heuristic receptor-class tolerance defaults adapted from Piru `0cbcb99`
+/// (`ReceptorClasses.swift`, GPL-3.0). Time-scales and shift ceilings are
+/// qualitative mechanistic defaults bounded to clinically plausible ranges.
 LayeredClassParams layeredClassParameters(ToleranceReceptorClass cls) {
   const day = 24.0;
   const month = 30.0 * day;
   return switch (cls) {
+    // 5-HT2A tachyphylaxis: max steady-state right-shift exp(0.9 + 1.9) ~= 16.4x.
     ToleranceReceptorClass.psychedelic5ht2a => const LayeredClassParams(
       receptorClass: ToleranceReceptorClass.psychedelic5ht2a,
-      acuteShiftMax: 1.2,
+      acuteShiftMax: 0.9,
       tauAcuteH: 18.0,
-      adaptiveShiftMax: 2.5,
+      adaptiveShiftMax: 1.9,
       tauAdaptiveH: 3.5 * day,
       deepShiftMax: 0.0,
       tauDeepH: 3.0 * month,
     ),
+    // Mu-opioid: max chronic right-shift exp(0.25 + 1.45 + 0.80) ~= 12.2x;
+    // respiratory safety endpoint max exp(0.12 + 0.85) ~= 2.64x (shallower and
+    // faster-recovering than analgesia/euphoria), preserving the chronic &
+    // post-break overdose vulnerability gap without unbounded overshoot.
     ToleranceReceptorClass.muOpioid => const LayeredClassParams(
       receptorClass: ToleranceReceptorClass.muOpioid,
-      acuteShiftMax: 0.3,
+      acuteShiftMax: 0.25,
       tauAcuteH: 4.0,
-      adaptiveShiftMax: 1.8,
+      adaptiveShiftMax: 1.45,
       tauAdaptiveH: 20.0 * day,
-      deepShiftMax: 1.1,
+      deepShiftMax: 0.80,
       tauDeepH: 3.0 * month,
       safetyEndpoint: SafetyEndpointParams(
         kind: SafetyEndpointKind.respiratory,
-        acuteShiftMax: 0.15,
+        acuteShiftMax: 0.12,
         tauAcuteH: 4.0,
-        adaptiveShiftMax: 1.0,
+        adaptiveShiftMax: 0.85,
         tauAdaptiveH: 10.0 * day,
       ),
     ),
+    // Catecholamine stimulant: max chronic right-shift exp(0.65 + 0.35 + 1.05) ~= 7.8x.
     ToleranceReceptorClass.catecholamineStimulant => const LayeredClassParams(
       receptorClass: ToleranceReceptorClass.catecholamineStimulant,
-      acuteShiftMax: 0.8,
+      acuteShiftMax: 0.65,
       tauAcuteH: 9.0,
-      adaptiveShiftMax: 0.4,
+      adaptiveShiftMax: 0.35,
       tauAdaptiveH: 12.0 * day,
-      deepShiftMax: 1.6,
+      deepShiftMax: 1.05,
       tauDeepH: 9.0 * month,
       gaugeOccupancyCap: 0.5,
       safetyEndpoint: SafetyEndpointParams(
         kind: SafetyEndpointKind.cardiovascular,
         acuteShiftMax: 0.0,
         tauAcuteH: 4.0,
-        adaptiveShiftMax: 0.6,
+        adaptiveShiftMax: 0.55,
         tauAdaptiveH: 12.0 * day,
       ),
     ),
@@ -249,16 +257,18 @@ LayeredClassParams layeredClassParameters(ToleranceReceptorClass cls) {
       receptorClass: ToleranceReceptorClass.gaba,
       acuteShiftMax: 0.4,
       tauAcuteH: 6.0,
-      adaptiveShiftMax: 2.0,
+      adaptiveShiftMax: 1.9,
       tauAdaptiveH: 14.0 * day,
       deepShiftMax: 0.0,
       tauDeepH: 3.0 * month,
+      // Sedation tolerizes rapidly while cognitive/psychomotor impairment
+      // develops only slight slow tolerance (`exp(0.20) ~= 1.22x`).
       safetyEndpoint: SafetyEndpointParams(
         kind: SafetyEndpointKind.cognitiveImpairment,
         acuteShiftMax: 0.0,
         tauAcuteH: 6.0,
-        adaptiveShiftMax: 0.0,
-        tauAdaptiveH: 14.0 * day,
+        adaptiveShiftMax: 0.20,
+        tauAdaptiveH: 28.0 * day,
       ),
       effectEndpoints: [
         EffectEndpointParams(
@@ -278,13 +288,13 @@ LayeredClassParams layeredClassParameters(ToleranceReceptorClass cls) {
         ),
         EffectEndpointParams(
           axis: ToleranceEffectAxis.memory,
-          adaptiveShiftMax: 0.0,
-          tauAdaptiveH: 14.0 * day,
+          adaptiveShiftMax: 0.20,
+          tauAdaptiveH: 28.0 * day,
         ),
         EffectEndpointParams(
           axis: ToleranceEffectAxis.coordination,
-          adaptiveShiftMax: 0.0,
-          tauAdaptiveH: 14.0 * day,
+          adaptiveShiftMax: 0.20,
+          tauAdaptiveH: 28.0 * day,
         ),
       ],
     ),
@@ -356,7 +366,7 @@ LayeredClassParams layeredClassParameters(ToleranceReceptorClass cls) {
       receptorClass: ToleranceReceptorClass.unknown,
       acuteShiftMax: 0.0,
       tauAcuteH: 4.0,
-      adaptiveShiftMax: 0.7,
+      adaptiveShiftMax: 0.0,
       tauAdaptiveH: 7.0 * day,
       deepShiftMax: 0.0,
       tauDeepH: 3.0 * month,
@@ -586,6 +596,54 @@ class LayeredToleranceSnapshot {
     if (safe == null || safe <= 0) return null;
     return shiftFactorNow / safe;
   }
+
+  static double _interpSeries(
+    List<double> xs,
+    List<double> ys,
+    double t, {
+    double decayTauH = 168.0,
+  }) {
+    final n = math.min(xs.length, ys.length);
+    if (n == 0) return 1.0;
+    if (t <= xs.first) return ys.first.clamp(1.0, 100.0);
+    if (t >= xs[n - 1]) {
+      final dt = t - xs[n - 1];
+      final lnEnd = math.log(math.max(1.0, ys[n - 1]));
+      return math.exp(lnEnd * math.exp(-dt / math.max(1.0, decayTauH)))
+          .clamp(1.0, 100.0);
+    }
+    var lo = 0;
+    var hi = n - 1;
+    while (lo + 1 < hi) {
+      final mid = (lo + hi) >> 1;
+      if (xs[mid] <= t) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    final span = xs[hi] - xs[lo];
+    if (span <= 1e-9) return ys[lo].clamp(1.0, 100.0);
+    final f = ((t - xs[lo]) / span).clamp(0.0, 1.0);
+    return (ys[lo] + (ys[hi] - ys[lo]) * f).clamp(1.0, 100.0);
+  }
+
+  /// Time-resolved desired-effect `EC50` right-shift factor `S(t) >= 1.0` at
+  /// epoch hour [t] (causal: never retroactively leaks future tolerance).
+  double interpolateShiftFactor(double t) {
+    final p = layeredClassParameters(receptorClass);
+    return _interpSeries(timeH, shiftFactorSeries, t, decayTauH: p.tauAdaptiveH);
+  }
+
+  /// Time-resolved safety-endpoint `EC50` right-shift factor `S_safe(t) >= 1.0`
+  /// at epoch hour [t], or `null` when this class has no split safety endpoint.
+  double? interpolateSafetyShiftFactor(double t) {
+    final series = safetyShiftSeries;
+    if (series == null || series.isEmpty) return null;
+    final p = layeredClassParameters(receptorClass);
+    final tau = p.safetyEndpoint?.tauAdaptiveH ?? p.tauAdaptiveH;
+    return _interpSeries(timeH, series, t, decayTauH: tau);
+  }
 }
 
 /// Integrates a 3-timescale log-shift tolerance trajectory (`sAcute`,
@@ -650,8 +708,7 @@ LayeredToleranceSnapshot integrateLayeredTolerancePool({
   var sAdaptSafe = 0.0;
 
   ({
-    double occ,
-    double effDrive,
+    double agonistOcc,
     bool anySynth,
     double maxEsc,
     double mu,
@@ -664,15 +721,24 @@ LayeredToleranceSnapshot integrateLayeredTolerancePool({
     for (final c in contributors) {
       final u = c.driveU[i];
       if (u > 1e-9) {
+        final eps = c.intrinsicEfficacy.isFinite
+            ? c.intrinsicEfficacy.clamp(0.0, 1.0)
+            : 1.0;
         sumU += u;
-        sumEffU += u * c.intrinsicEfficacy;
-        if (c.suppressesSynthesis) anySynth = true;
-        final esc = c.escalationAtGrid[i];
-        if (esc > maxEsc) maxEsc = esc;
+        sumEffU += u * eps;
+        if (eps > 0 && c.suppressesSynthesis) anySynth = true;
+        if (eps > 0) {
+          final esc = c.escalationAtGrid[i];
+          if (esc > maxEsc) maxEsc = esc;
+        }
       }
     }
-    final occ = sumU > 0 ? (sumU / (1.0 + sumU)).clamp(0.0, 1.0) : 0.0;
-    final effDrive = sumU > 0 ? (sumEffU / sumU).clamp(0.05, 1.0) : 1.0;
+    // Gaddum competitive efficacy-weighted receptor activation:
+    // pure antagonists (eps == 0, e.g. naloxone) occupy the denominator
+    // without generating agonist signaling (agonistOcc == 0) and attenuate
+    // co-administered agonist tolerance drive.
+    final agonistOcc =
+        sumU > 0 ? (sumEffU / (1.0 + sumU)).clamp(0.0, 1.0) : 0.0;
 
     var mu = 1.0;
     for (final mod in modulators) {
@@ -682,8 +748,7 @@ LayeredToleranceSnapshot integrateLayeredTolerancePool({
       }
     }
     return (
-      occ: occ,
-      effDrive: effDrive,
+      agonistOcc: agonistOcc,
       anySynth: anySynth,
       maxEsc: maxEsc,
       mu: mu.clamp(0.0, 2.0),
@@ -696,8 +761,7 @@ LayeredToleranceSnapshot integrateLayeredTolerancePool({
     final dt = grid[i] - grid[i - 1];
     final cur = evalPoint(i);
     if (dt > 0) {
-      final occMid = 0.5 * (prev.occ + cur.occ);
-      final effMid = 0.5 * (prev.effDrive + cur.effDrive);
+      final occMid = 0.5 * (prev.agonistOcc + cur.agonistOcc);
       final muMid = 0.5 * (prev.mu + cur.mu);
       final escMid = math.max(prev.maxEsc, cur.maxEsc);
       final synthActive = prev.anySynth || cur.anySynth;
@@ -724,7 +788,7 @@ LayeredToleranceSnapshot integrateLayeredTolerancePool({
         current: sAdaptive,
         shiftMax: params.adaptiveShiftMax,
         occupancy: occMid,
-        drive: muMid * effMid,
+        drive: muMid,
         dtH: dt,
         tauH: params.tauAdaptiveH,
       );
@@ -752,7 +816,7 @@ LayeredToleranceSnapshot integrateLayeredTolerancePool({
         current: sSynth,
         shiftMax: params.synthesisShiftMax,
         occupancy: occMid,
-        drive: (synthActive ? 1.0 : 0.0) * effMid,
+        drive: synthActive ? 1.0 : 0.0,
         dtH: dt,
         tauH: params.tauSynthesisH,
       );

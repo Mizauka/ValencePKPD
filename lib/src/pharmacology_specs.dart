@@ -51,6 +51,93 @@ enum ReleasePhaseKind {
   }
 }
 
+void _rejectUnknownKeys(
+  Map raw,
+  Set<String> allowed,
+  String context,
+  bool strict,
+) {
+  if (!strict) return;
+  for (final k in raw.keys) {
+    final ks = k.toString();
+    if (!allowed.contains(ks)) {
+      throw FormatException('$context contains unknown key "$ks"');
+    }
+  }
+}
+
+const Set<String> _kReleasePhaseKeys = {
+  'fraction',
+  'lag_h',
+  'kind',
+  'tmax_h',
+  'ka',
+  'half_life_h',
+  'duration_h',
+  'ascending',
+};
+
+const Set<String> _kReleaseProfileKeys = {
+  'phases',
+  'relative_bioavailability',
+};
+
+const Set<String> _kSaturableKineticsKeys = {
+  'mode',
+  'km_mg_l',
+  'vmax_mg_h_kg',
+  'parent_renal_ke',
+};
+
+const Set<String> _kCypRoleKeys = {
+  'pathway',
+  'role',
+  'tier',
+  'fm',
+  'prodrug_activation',
+  'mbi',
+  'c50_nm',
+  'ki_nm',
+  'fu_plasma',
+  'source',
+};
+
+const Set<String> _kToleranceModelKeys = {
+  'receptor_class',
+  'acute_max',
+  'tau_acute_h',
+  'adaptive_max',
+  'tau_adaptive_d',
+  'deep_max',
+  'tau_deep_d',
+  'synthesis_max',
+  'tau_synthesis_d',
+  'heavy_ceiling_mg',
+  'intrinsic_efficacy',
+  'suppresses_serotonin_synthesis',
+  'modulates',
+};
+
+const Set<String> _kToleranceModulationEdgeKeys = {
+  'target_class',
+  'mu_factor',
+};
+
+const Set<String> _kIivKeys = {
+  'omega_cl',
+  'omega_lag',
+  'omega_ec50',
+};
+
+const Set<String> _kSleepPharmacologyKeys = {
+  'wake_drive',
+  'sedation_drive',
+  'adenosine_blockade',
+  'melatonin_drive',
+  'hr_bpm_at_ec50',
+  'iiv',
+};
+
 /// One release phase of an extended-release or biphasic oral formulation (§30.15).
 class ReleasePhaseSpec {
   const ReleasePhaseSpec({
@@ -97,6 +184,12 @@ class ReleasePhaseSpec {
       }
       return null;
     }
+    _rejectUnknownKeys(
+      raw,
+      _kReleasePhaseKeys,
+      'DrugRecord("$drugId") release_profile.phases[$index]',
+      strict,
+    );
 
     double? posNum(String key, {bool allowZero = false, bool required = false}) {
       if (!raw.containsKey(key) || raw[key] == null) {
@@ -226,6 +319,12 @@ class ReleaseProfile {
       }
       return null;
     }
+    _rejectUnknownKeys(
+      raw,
+      _kReleaseProfileKeys,
+      'DrugRecord("$drugId") release_profile',
+      strict,
+    );
     final rawPhases = raw['phases'];
     if (rawPhases is! List || rawPhases.isEmpty) {
       if (strict) {
@@ -366,6 +465,12 @@ class SaturableKineticsSpec {
       }
       return null;
     }
+    _rejectUnknownKeys(
+      raw,
+      _kSaturableKineticsKeys,
+      'DrugRecord("$drugId") saturable_kinetics',
+      strict,
+    );
     final mode = SaturableMode.tryFromId(raw['mode']?.toString());
     if (mode == null) {
       if (strict) {
@@ -441,6 +546,22 @@ enum CypPathway {
   const CypPathway(this.id);
   final String id;
 
+  /// Whether this pathway represents a hepatic metabolic enzyme that scales
+  /// systemic clearance directly via Rowland-Matin `clMult(t)`. Transporters
+  /// (`P_GP`, `BCRP`) and synaptic monoamine oxidases (`MAO_A`, `MAO_B`)
+  /// still emit mechanistic DDI warnings but do not distort hepatic `ke`.
+  bool get isHepaticClearanceEnzyme => switch (this) {
+    CypPathway.pGp ||
+    CypPathway.bcrp ||
+    CypPathway.maoA ||
+    CypPathway.maoB => false,
+    _ => true,
+  };
+
+  /// Whether classical transcriptional nuclear-receptor induction applies to
+  /// this pathway (`CYP2D6` is non-inducible by PXR/CAR/AhR).
+  bool get isInducible => this != CypPathway.cyp2d6;
+
   static CypPathway? tryFromId(String? raw) {
     if (raw == null || raw.trim().isEmpty) return null;
     final norm = raw
@@ -501,32 +622,48 @@ enum CypRoleTier {
   const CypRoleTier(this.id);
   final String id;
 
-  /// Fractional enzyme inhibition at saturating perpetrator exposure.
+  /// Fractional enzyme inhibition at saturating perpetrator exposure, calibrated
+  /// to FDA / ICH M12 Rowland-Matin AUC ratios on a sensitive probe (`fm = 0.85`):
+  /// - `strong` (`0.95`): `AUC × 5.20` (`>= 5×`)
+  /// - `moderate` (`0.72`): `AUC × 2.58` (`2–5×`)
+  /// - `weak` (`0.40`): `AUC × 1.52` (`1.25–2×`)
   double get inhibitionMax => switch (this) {
-    CypRoleTier.strong => 0.85,
-    CypRoleTier.moderate => 0.60,
-    CypRoleTier.weak => 0.30,
-    _ => 0.0,
-  };
-
-  /// Fractional enzyme induction boost at saturating perpetrator exposure.
-  double get inductionMax => switch (this) {
-    CypRoleTier.strong => 2.50,
-    CypRoleTier.moderate => 1.10,
+    CypRoleTier.strong => 0.95,
+    CypRoleTier.moderate => 0.72,
     CypRoleTier.weak => 0.40,
     _ => 0.0,
   };
 
-  /// Default fraction metabolized `f_m` when not explicitly stated on a substrate.
+  /// Fractional enzyme induction boost at saturating perpetrator exposure,
+  /// calibrated to FDA / ICH M12 AUC reductions on a sensitive probe (`fm = 0.85`):
+  /// - `strong` (`5.0`): `AUC ↓ 81%` (`>= 80%`)
+  /// - `moderate` (`2.0`): `AUC ↓ 63%` (`50–80%`)
+  /// - `weak` (`0.60`): `AUC ↓ 34%` (`20–50%`)
+  double get inductionMax => switch (this) {
+    CypRoleTier.strong => 5.0,
+    CypRoleTier.moderate => 2.0,
+    CypRoleTier.weak => 0.60,
+    _ => 0.0,
+  };
+
+  /// Fallback fraction metabolized `f_m` for non-strict parsing when omitted on
+  /// a substrate (`strict: true` requires explicit `fm`). Note `narrowTi`
+  /// reflects clinical therapeutic index rather than implying `fm = 0.85`.
   double get defaultFm => switch (this) {
-    CypRoleTier.narrowTi || CypRoleTier.sensitive => 0.85,
+    CypRoleTier.sensitive => 0.85,
     CypRoleTier.moderateSensitive => 0.60,
+    CypRoleTier.narrowTi => 0.50,
     CypRoleTier.substrate => 0.35,
     _ => 0.35,
   };
 
-  static CypRoleTier? tryFromId(String? raw, {required CypRoleKind role}) {
+  static CypRoleTier? tryFromId(
+    String? raw, {
+    required CypRoleKind role,
+    bool allowImplicitDefault = true,
+  }) {
     if (raw == null || raw.trim().isEmpty) {
+      if (!allowImplicitDefault) return null;
       return role == CypRoleKind.substrate
           ? CypRoleTier.substrate
           : CypRoleTier.moderate;
@@ -561,6 +698,8 @@ class CypRoleSpec {
     this.prodrugActivation = false,
     this.mbi = false,
     this.c50Nm,
+    this.fuPlasma,
+    this.source,
   });
 
   final CypPathway pathway;
@@ -569,7 +708,19 @@ class CypRoleSpec {
   final double? fm;
   final bool prodrugActivation;
   final bool mbi;
+
+  /// Explicit perpetrator unbound/total inhibition `Ki` or induction `EC50` in
+  /// nanomolar (`nM`). Required to activate quantitative PK curve modulation;
+  /// when omitted, the role still triggers qualitative mechanistic DDI warnings.
   final double? c50Nm;
+
+  /// Optional perpetrator unbound plasma fraction `f_u,p` in `(0, 1]`. When
+  /// provided alongside [c50Nm], enzyme engagement compares unbound plasma
+  /// concentration `C_u = C_total * fuPlasma` against unbound `Ki`/`EC50`.
+  final double? fuPlasma;
+
+  /// Optional provenance citation for this role entry (e.g. FDA label / Flockhart).
+  final String? source;
 
   double get effectiveFm =>
       role == CypRoleKind.substrate ? (fm ?? tier.defaultFm) : 0.0;
@@ -600,6 +751,12 @@ class CypRoleSpec {
         }
         continue;
       }
+      _rejectUnknownKeys(
+        item,
+        _kCypRoleKeys,
+        'DrugRecord("$drugId") cyp_roles[$i]',
+        strict,
+      );
       final pathway = CypPathway.tryFromId(item['pathway']?.toString());
       final role = CypRoleKind.tryFromId(item['role']?.toString());
       if (pathway == null || role == null) {
@@ -610,11 +767,15 @@ class CypRoleSpec {
         }
         continue;
       }
-      final tier = CypRoleTier.tryFromId(item['tier']?.toString(), role: role);
+      final tier = CypRoleTier.tryFromId(
+        item['tier']?.toString(),
+        role: role,
+        allowImplicitDefault: !strict,
+      );
       if (tier == null) {
         if (strict) {
           throw FormatException(
-            'DrugRecord("$drugId") cyp_roles[$i] has invalid tier="${item['tier']}" for role="${role.id}"',
+            'DrugRecord("$drugId") cyp_roles[$i] missing or invalid tier="${item['tier']}" for role="${role.id}"',
           );
         }
         continue;
@@ -633,6 +794,10 @@ class CypRoleSpec {
             'DrugRecord("$drugId") cyp_roles[$i].fm must be in (0, 1]',
           );
         }
+      } else if (strict && role == CypRoleKind.substrate) {
+        throw FormatException(
+          'DrugRecord("$drugId") cyp_roles[$i] substrate role must declare explicit "fm"',
+        );
       }
 
       var prodrugAct = false;
@@ -659,13 +824,46 @@ class CypRoleSpec {
       }
 
       double? c50Nm;
-      if (item.containsKey('c50_nm') && item['c50_nm'] != null) {
-        final v = item['c50_nm'];
+      final rawC50Key =
+          item.containsKey('c50_nm') && item['c50_nm'] != null
+              ? 'c50_nm'
+              : (item.containsKey('ki_nm') && item['ki_nm'] != null
+                    ? 'ki_nm'
+                    : null);
+      if (rawC50Key != null) {
+        final v = item[rawC50Key];
         if (v is num && v.toDouble().isFinite && v.toDouble() > 0) {
           c50Nm = v.toDouble();
         } else if (strict) {
           throw FormatException(
-            'DrugRecord("$drugId") cyp_roles[$i].c50_nm must be > 0',
+            'DrugRecord("$drugId") cyp_roles[$i].$rawC50Key must be > 0',
+          );
+        }
+      }
+
+      double? fuPlasma;
+      if (item.containsKey('fu_plasma') && item['fu_plasma'] != null) {
+        final v = item['fu_plasma'];
+        if (v is num &&
+            v.toDouble().isFinite &&
+            v.toDouble() > 0 &&
+            v.toDouble() <= 1.0) {
+          fuPlasma = v.toDouble();
+        } else if (strict) {
+          throw FormatException(
+            'DrugRecord("$drugId") cyp_roles[$i].fu_plasma must be in (0, 1]',
+          );
+        }
+      }
+
+      String? source;
+      if (item.containsKey('source') && item['source'] != null) {
+        if (item['source'] is String &&
+            (item['source'] as String).trim().isNotEmpty) {
+          source = (item['source'] as String).trim();
+        } else if (strict) {
+          throw FormatException(
+            'DrugRecord("$drugId") cyp_roles[$i].source must be a non-empty string',
           );
         }
       }
@@ -682,6 +880,8 @@ class CypRoleSpec {
           prodrugActivation: prodrugAct,
           mbi: mbi,
           c50Nm: c50Nm,
+          fuPlasma: fuPlasma,
+          source: source,
         ),
       );
     }
@@ -702,6 +902,8 @@ class CypRoleSpec {
     if (prodrugActivation) 'prodrug_activation': true,
     if (mbi) 'mbi': true,
     if (c50Nm != null) 'c50_nm': c50Nm,
+    if (fuPlasma != null) 'fu_plasma': fuPlasma,
+    if (source != null) 'source': source,
   };
 }
 
@@ -817,6 +1019,12 @@ class ToleranceModelSpec {
       }
       return null;
     }
+    _rejectUnknownKeys(
+      raw,
+      _kToleranceModelKeys,
+      'DrugRecord("$drugId") tolerance_model',
+      strict,
+    );
 
     ToleranceReceptorClass? receptorClass;
     if (raw.containsKey('receptor_class') && raw['receptor_class'] != null) {
@@ -853,8 +1061,10 @@ class ToleranceModelSpec {
       return d;
     }
 
+    // Inclusive `[0.0, 1.0]` so pure competitive antagonists (e.g. naloxone,
+    // `intrinsic_efficacy: 0.0`) are valid and drive zero agonist tolerance.
     final efficacy =
-        optNum('intrinsic_efficacy', allowZero: false, maxVal: 1.0) ?? 1.0;
+        optNum('intrinsic_efficacy', allowZero: true, maxVal: 1.0) ?? 1.0;
 
     var suppresses = false;
     if (raw.containsKey('suppresses_serotonin_synthesis') &&
@@ -888,6 +1098,12 @@ class ToleranceModelSpec {
             }
             continue;
           }
+          _rejectUnknownKeys(
+            e,
+            _kToleranceModulationEdgeKeys,
+            'DrugRecord("$drugId") tolerance_model.modulates[$i]',
+            strict,
+          );
           final tc = ToleranceReceptorClass.tryFromId(
             e['target_class']?.toString(),
           );
@@ -978,6 +1194,12 @@ class InterIndividualVariabilitySpec {
       }
       return null;
     }
+    _rejectUnknownKeys(
+      raw,
+      _kIivKeys,
+      'DrugRecord("$drugId") sleep_pharmacology.iiv',
+      strict,
+    );
     double readOmega(String key, double fallback) {
       if (!raw.containsKey(key) || raw[key] == null) return fallback;
       final v = raw[key];
@@ -1011,25 +1233,37 @@ class InterIndividualVariabilitySpec {
 
 /// Optional sleep-horizon, wearable heart-rate coupling, and IIV specification
 /// (§30.18).
+///
+/// Numeric override fields are nullable so partial JSON declarations (e.g.
+/// providing only `iiv` or `hr_bpm_at_ec50`) merge field-by-field onto
+/// mechanism defaults in `resolveEffectiveSleepPharmacology` instead of zeroing
+/// omitted channels.
 class SleepPharmacologySpec {
   const SleepPharmacologySpec({
-    this.wakeDrive = 0.0,
-    this.sedationDrive = 0.0,
-    this.adenosineBlockade = 0.0,
-    this.melatoninDrive = 0.0,
-    this.hrBpmAtEc50 = 0.0,
+    this.wakeDrive,
+    this.sedationDrive,
+    this.adenosineBlockade,
+    this.melatoninDrive,
+    this.hrBpmAtEc50,
     this.iiv,
   });
 
-  final double wakeDrive;
-  final double sedationDrive;
-  final double adenosineBlockade;
-  final double melatoninDrive;
+  final double? wakeDrive;
+  final double? sedationDrive;
+  final double? adenosineBlockade;
+  final double? melatoninDrive;
 
   /// Expected autonomic delta heart-rate shift (bpm) at `C = EC50` (`> 0` for
-  /// sympathomimetic stimulants, `< 0` for vagal/sympatholytic agents).
-  final double hrBpmAtEc50;
+  /// sympathomimetic stimulants or anticholinergic tachycardia, `< 0` for
+  /// vagal/sympatholytic agents).
+  final double? hrBpmAtEc50;
   final InterIndividualVariabilitySpec? iiv;
+
+  double get effectiveWakeDrive => wakeDrive ?? 0.0;
+  double get effectiveSedationDrive => sedationDrive ?? 0.0;
+  double get effectiveAdenosineBlockade => adenosineBlockade ?? 0.0;
+  double get effectiveMelatoninDrive => melatoninDrive ?? 0.0;
+  double get effectiveHrBpmAtEc50 => hrBpmAtEc50 ?? 0.0;
 
   static SleepPharmacologySpec? parse(
     dynamic raw, {
@@ -1045,8 +1279,14 @@ class SleepPharmacologySpec {
       }
       return null;
     }
-    double nonNeg(String key, {double? maxVal}) {
-      if (!raw.containsKey(key) || raw[key] == null) return 0.0;
+    _rejectUnknownKeys(
+      raw,
+      _kSleepPharmacologyKeys,
+      'DrugRecord("$drugId") sleep_pharmacology',
+      strict,
+    );
+    double? optNonNeg(String key, {double? maxVal}) {
+      if (!raw.containsKey(key) || raw[key] == null) return null;
       final v = raw[key];
       if (v is num &&
           v.toDouble().isFinite &&
@@ -1059,10 +1299,10 @@ class SleepPharmacologySpec {
           'DrugRecord("$drugId") sleep_pharmacology.$key out of range',
         );
       }
-      return 0.0;
+      return null;
     }
 
-    var hrBpm = 0.0;
+    double? hrBpm;
     if (raw.containsKey('hr_bpm_at_ec50') && raw['hr_bpm_at_ec50'] != null) {
       final v = raw['hr_bpm_at_ec50'];
       if (v is num && v.toDouble().isFinite && v.toDouble().abs() <= 80.0) {
@@ -1081,21 +1321,21 @@ class SleepPharmacologySpec {
     );
 
     return SleepPharmacologySpec(
-      wakeDrive: nonNeg('wake_drive'),
-      sedationDrive: nonNeg('sedation_drive'),
-      adenosineBlockade: nonNeg('adenosine_blockade', maxVal: 1.0),
-      melatoninDrive: nonNeg('melatonin_drive'),
+      wakeDrive: optNonNeg('wake_drive'),
+      sedationDrive: optNonNeg('sedation_drive'),
+      adenosineBlockade: optNonNeg('adenosine_blockade', maxVal: 1.0),
+      melatoninDrive: optNonNeg('melatonin_drive'),
       hrBpmAtEc50: hrBpm,
       iiv: iiv,
     );
   }
 
   Map<String, dynamic> toJson() => {
-    if (wakeDrive > 0) 'wake_drive': wakeDrive,
-    if (sedationDrive > 0) 'sedation_drive': sedationDrive,
-    if (adenosineBlockade > 0) 'adenosine_blockade': adenosineBlockade,
-    if (melatoninDrive > 0) 'melatonin_drive': melatoninDrive,
-    if (hrBpmAtEc50.abs() > 1e-9) 'hr_bpm_at_ec50': hrBpmAtEc50,
+    if (wakeDrive != null) 'wake_drive': wakeDrive,
+    if (sedationDrive != null) 'sedation_drive': sedationDrive,
+    if (adenosineBlockade != null) 'adenosine_blockade': adenosineBlockade,
+    if (melatoninDrive != null) 'melatonin_drive': melatoninDrive,
+    if (hrBpmAtEc50 != null) 'hr_bpm_at_ec50': hrBpmAtEc50,
     if (iiv != null) 'iiv': iiv!.toJson(),
   };
 }

@@ -43,6 +43,7 @@ class MechanisticCypFinding {
     required this.zhTwSummary,
     required this.enSummary,
     required this.jaSummary,
+    this.sources = const [],
   });
 
   final String perpetratorId;
@@ -63,6 +64,7 @@ class MechanisticCypFinding {
   final String zhTwSummary;
   final String enSummary;
   final String jaSummary;
+  final List<String> sources;
 
   bool get isPersistent => isMbi || perpetratorRole == CypRoleKind.inducer;
 
@@ -71,7 +73,44 @@ class MechanisticCypFinding {
       : 'cyp_metabolic';
 }
 
-DdiSeverity? _ichM12PkSeverity(CypRoleTier perpetrator, CypRoleTier victim) {
+const String _kMechanisticCypDefaultProvenance =
+    'Mechanistic CYP pathway inference (enzyme-class model; verify pair-specific clinical label)';
+
+DdiSeverity? _ichM12PkSeverity({
+  required CypRoleTier perpetrator,
+  required CypRoleTier victim,
+  required double victimFm,
+  required CypInteractionPolarity polarity,
+}) {
+  // Minor substrate pathway (fm < 0.25) on a non-NTI drug yields < 1.33x AUC
+  // shift even under strong inhibition -> at most caution, never unsafe.
+  if (victimFm < 0.25 && victim != CypRoleTier.narrowTi) {
+    return perpetrator == CypRoleTier.strong ? DdiSeverity.caution : null;
+  }
+
+  // Distinguish efficacy loss (induction of clearance or prodrug blockade)
+  // from acute exposure-increase toxicity: non-NTI efficacy loss caps at
+  // caution while strong NTI efficacy loss (e.g. anticonvulsant failure) is unsafe.
+  if (polarity == CypInteractionPolarity.efficacyLoss) {
+    return switch ((perpetrator, victim)) {
+      (CypRoleTier.strong, CypRoleTier.narrowTi) => DdiSeverity.unsafe,
+      (
+        CypRoleTier.strong,
+        CypRoleTier.sensitive ||
+            CypRoleTier.moderateSensitive ||
+            CypRoleTier.substrate,
+      ) =>
+        DdiSeverity.caution,
+      (CypRoleTier.moderate, CypRoleTier.narrowTi) => DdiSeverity.caution,
+      (
+        CypRoleTier.moderate,
+        CypRoleTier.sensitive || CypRoleTier.moderateSensitive,
+      ) =>
+        DdiSeverity.caution,
+      _ => null,
+    };
+  }
+
   return switch ((perpetrator, victim)) {
     (CypRoleTier.strong, CypRoleTier.narrowTi) => DdiSeverity.danger,
     (
@@ -90,6 +129,8 @@ DdiSeverity? _ichM12PkSeverity(CypRoleTier perpetrator, CypRoleTier victim) {
     ) =>
       DdiSeverity.caution,
     (CypRoleTier.weak, CypRoleTier.narrowTi) => DdiSeverity.caution,
+    (CypRoleTier.weak, CypRoleTier.sensitive) when victimFm >= 0.50 =>
+      DdiSeverity.caution,
     _ => null,
   };
 }
@@ -129,11 +170,11 @@ const Map<DdiSeverity, int> _kSevRank = {
     if (polarity == CypInteractionPolarity.efficacyLoss) {
       return (
         zhCn:
-            '$perpName 为 $pw $strengthZhCn抑制剂，会阻断前药 $vicName 的体内生物活化，显著削弱或抵消其药效（切勿盲目加量，以免母药蓄积中毒）。',
+            '$perpName 为 $pw $strengthZhCn抑制剂，会阻断前药 $vicName 的体内生物活化，显著削弱或抵消其活性药效（切勿因疗效不足而自行盲目加量）。',
         zhTw:
-            '$perpName 為 $pw $strengthZhTw抑制劑，會阻斷前驅藥 $vicName 的體內生物活化，顯著削弱或抵消其藥效（切勿盲目加量，以免母藥蓄積中毒）。',
-        en: '$strengthEn $pw inhibition by $perpName blocks bioactivation of prodrug $vicName, risking loss of efficacy while accumulating parent drug.',
-        ja: '$perpName による$strengthJaな $pw 阻害によりプロドラッグ $vicName の生体内活性化が妨げられ、薬効減弱および未変化体蓄積のリスクがあります。',
+            '$perpName 為 $pw $strengthZhTw抑制劑，會阻斷前驅藥 $vicName 的體內生物活化，顯著削弱或抵消其活性藥效（切勿因療效不足而自行盲目加量）。',
+        en: '$strengthEn $pw inhibition by $perpName blocks bioactivation of prodrug $vicName, markedly reducing active efficacy (do not escalate dose to compensate).',
+        ja: '$perpName による$strengthJaな $pw 阻害によりプロドラッグ $vicName の生体内活性化が妨げられ、薬効が著しく減弱するおそれがあります（自己判断で増量しないでください）。',
       );
     }
     return (
@@ -208,18 +249,27 @@ List<MechanisticCypFinding> evaluateMechanisticCypPair(
           perp.role != CypRoleKind.inducer) {
         continue;
       }
+      // CYP2D6 is non-inducible by nuclear receptors; ignore erroneous inducers.
+      if (perp.role == CypRoleKind.inducer && !perp.pathway.isInducible) {
+        continue;
+      }
       for (final vic in vicDrug.cypRoles) {
         if (vic.role != CypRoleKind.substrate || vic.pathway != perp.pathway) {
           continue;
         }
-        final sev = _ichM12PkSeverity(perp.tier, vic.tier);
-        if (sev == null) continue;
         final isEffLoss = vic.prodrugActivation
             ? perp.role == CypRoleKind.inhibitor
             : perp.role == CypRoleKind.inducer;
         final polarity = isEffLoss
             ? CypInteractionPolarity.efficacyLoss
             : CypInteractionPolarity.exposureIncrease;
+        final sev = _ichM12PkSeverity(
+          perpetrator: perp.tier,
+          victim: vic.tier,
+          victimFm: vic.effectiveFm,
+          polarity: polarity,
+        );
+        if (sev == null) continue;
         final copy = _formatCypSummary(
           perpName: perpName,
           vicName: vicName,
@@ -227,6 +277,11 @@ List<MechanisticCypFinding> evaluateMechanisticCypPair(
           vic: vic,
           polarity: polarity,
         );
+        final sources = <String>[
+          _kMechanisticCypDefaultProvenance,
+          if (perp.source != null) perp.source!,
+          if (vic.source != null && vic.source != perp.source) vic.source!,
+        ];
         out.add(
           MechanisticCypFinding(
             perpetratorId: perpDrug.drugId,
@@ -246,6 +301,7 @@ List<MechanisticCypFinding> evaluateMechanisticCypPair(
             zhTwSummary: copy.zhTw,
             enSummary: copy.en,
             jaSummary: copy.ja,
+            sources: List.unmodifiable(sources),
           ),
         );
       }
@@ -293,7 +349,9 @@ List<ActiveDdiWarning> buildActiveMechanisticCypWarnings({
             enSummary: f.enSummary,
             jaSummary: f.jaSummary,
             activeUntilH: overlapEnd,
-            sources: const ['FDA ICH M12 Drug Interaction Studies Guideline'],
+            sources: f.sources.isNotEmpty
+                ? f.sources
+                : const [_kMechanisticCypDefaultProvenance],
             reviewedAt: '2027-01-01',
             mechanism: f.mechanismKey,
             participants: [
@@ -317,19 +375,21 @@ List<ActiveDdiWarning> buildActiveMechanisticCypWarnings({
   return out;
 }
 
-/// Time-resolved enzyme clearance & prodrug-activation multipliers (`clMult(t)`,
-/// `prodrugActMult(t)`) derived from co-administered CYP inhibitors/inducers.
+/// Time-resolved hepatic enzyme clearance & prodrug-activation multipliers
+/// (`clMult(t)`, `prodrugActMult(t)`) derived from co-administered CYP
+/// inhibitors/inducers with explicit enzyme affinity (`c50_nm` / `ki_nm`).
 ///
-/// Mirrors Piru `EffectEngine.swift` dynamic `clMult` & `prodrugActMult`:
-/// - Perpetrator receptor/enzyme engagement at `t`:
-///   `occ_p(t) = C_p(t) / (C_p(t) + C50_p)` (with MBI washout persistence
-///   `tau_mbi ~ 36 h` when `mbi == true`, and enzyme synthesis lag `tau_ind ~ 48 h`
-///   for inducers).
-/// - Victim clearance multiplier across substrate pathways `r`:
-///   `pathMult = max(0.08, (1 - inh_r(t)) * (1 + ind_r(t)))`
-///   `clMult(t) = prod_r ((1 - fm_r) + fm_r * pathMult)`
-/// - Victim prodrug bioactivation multiplier:
-///   `prodrugActMult(t) = prod_r max(0.10, (1 - fm_r * inh_r(t)) * (1 + 0.5 * fm_r * ind_r(t)))`
+/// Follows the Rowland-Matin parallel-pathway model:
+/// - Perpetrator enzyme engagement requires explicit `c50_nm` (converted to
+///   plasma display units, scaled by `fu_plasma` when supplied so unbound
+///   concentration `C_u = C * fu` is compared against unbound `Ki`/`EC50`).
+/// - Multiple external perpetrators on one pathway combine via multiplicative
+///   residual enzyme activity `1 - prod_{p != v} (1 - inh_p(t))` (inhibitors)
+///   and additive fold-induction delta (inducers, `tau_ind = 96 h`).
+/// - Parallel hepatic clearance pathways on victim `v` sum cleanly:
+///   `clMult(t) = (1 - sum_r fm_r) + sum_r (fm_r * pathMult_r(t))`.
+/// - Past `gridH.last`, multipliers decay smoothly back to `1.0` instead of
+///   freezing permanently.
 class DynamicCypModulationProfile {
   const DynamicCypModulationProfile({
     required this.gridH,
@@ -353,7 +413,12 @@ class DynamicCypModulationProfile {
   static double _interp(List<double> xs, Float64List? ys, double t) {
     if (ys == null || xs.isEmpty || ys.length != xs.length) return 1.0;
     if (t <= xs.first) return ys.first;
-    if (t >= xs.last) return ys.last;
+    if (t >= xs.last) {
+      // Decay smoothly back toward unmodulated baseline (1.0) past grid end
+      // so long-half-life victims are never frozen at peak inhibition/induction.
+      final dt = t - xs.last;
+      return 1.0 + (ys.last - 1.0) * math.exp(-dt / 72.0);
+    }
     var lo = 0;
     var hi = xs.length - 1;
     while (lo + 1 < hi) {
@@ -374,8 +439,11 @@ class DynamicCypModulationProfile {
 /// Computes [DynamicCypModulationProfile] from unmodulated baseline PK curves
 /// [baselineSims] and active [drugsById].
 ///
-/// Returns `null` when no perpetrator-substrate overlap exists (zero overhead
-/// on ordinary single-drug or non-CYP sessions).
+/// Quantitative PK curve modulation requires explicit enzyme affinity
+/// (`c50_nm` / `ki_nm`) and valid `molecular_weight` on the perpetrator role
+/// so subjective CNS `EC50` is never mistaken for hepatic enzyme `Ki`. Roles
+/// without `c50_nm` still emit full qualitative warnings via
+/// [evaluateMechanisticCypPair].
 DynamicCypModulationProfile? computeDynamicCypModulation({
   required List<SimulationOutput> baselineSims,
   required Map<String, DrugRecord> drugsById,
@@ -389,7 +457,6 @@ DynamicCypModulationProfile? computeDynamicCypModulation({
           String groupId,
           DrugRecord drug,
           SimulationOutput sim,
-          double c50Display,
           List<CypRoleSpec> roles,
         })
       >[];
@@ -415,29 +482,33 @@ DynamicCypModulationProfile? computeDynamicCypModulation({
       }
     }
     if (matched == null) continue;
-    final pRoles = matched.cypRoles
+    final pRoles = matched.cypRoles.where((r) {
+      if (r.role != CypRoleKind.inhibitor && r.role != CypRoleKind.inducer) {
+        return false;
+      }
+      if (!r.pathway.isHepaticClearanceEnzyme) return false;
+      if (r.role == CypRoleKind.inducer && !r.pathway.isInducible) return false;
+      // Require explicit enzyme affinity (`c50_nm` / `ki_nm`) + MW for
+      // quantitative PK curve modulation.
+      return r.c50Nm != null &&
+          r.c50Nm! > 0 &&
+          matched!.molecularWeight > 0;
+    }).toList();
+    final vRoles = matched.cypRoles
         .where(
           (r) =>
-              r.role == CypRoleKind.inhibitor || r.role == CypRoleKind.inducer,
+              r.role == CypRoleKind.substrate &&
+              r.pathway.isHepaticClearanceEnzyme,
         )
-        .toList();
-    final vRoles = matched.cypRoles
-        .where((r) => r.role == CypRoleKind.substrate)
         .toList();
     if (pRoles.isNotEmpty) {
       for (final r in pRoles) {
         activePathways.add(r.pathway);
       }
-      final c50 = estimateSubstanceEc50(
-        drug: matched,
-        pk: sim,
-        weightKg: weightKg,
-      );
       perpetrators.add((
         groupId: sim.groupId,
         drug: matched,
         sim: sim,
-        c50Display: math.max(1e-6, c50),
         roles: pRoles,
       ));
     }
@@ -454,7 +525,17 @@ DynamicCypModulationProfile? computeDynamicCypModulation({
   if (perpetrators.isEmpty || victims.isEmpty) return null;
 
   final relevantVictims = victims
-      .where((v) => v.roles.any((r) => activePathways.contains(r.pathway)))
+      .where(
+        (v) => v.roles.any(
+          (r) =>
+              activePathways.contains(r.pathway) &&
+              perpetrators.any(
+                (p) =>
+                    p.groupId != v.groupId &&
+                    p.roles.any((pr) => pr.pathway == r.pathway),
+              ),
+        ),
+      )
       .toList();
   if (relevantVictims.isEmpty) return null;
 
@@ -477,37 +558,36 @@ DynamicCypModulationProfile? computeDynamicCypModulation({
   grid.add(maxT);
   final n = grid.length;
 
-  final inhibByPath = <CypPathway, Float64List>{};
-  final inducByPath = <CypPathway, Float64List>{};
+  // Store each perpetrator's modulation trace separately by `(groupId, pathway)`
+  // so victims NEVER receive self-inhibition/self-induction leakage from their
+  // own group and multiple external perpetrators combine multiplicatively.
+  final inhibCurves =
+      <CypPathway, List<({String groupId, Float64List values})>>{};
+  final inducCurves =
+      <CypPathway, List<({String groupId, Float64List values})>>{};
 
   for (final p in perpetrators) {
     for (final role in p.roles) {
-      // Optional explicit c50Nm converted to displayUnit when MW > 0; else EC50.
-      var c50 = p.c50Display;
-      if (role.c50Nm != null && p.drug.molecularWeight > 0) {
-        // 1 nM = 1e-6 mmol/L.
-        final convExact = tryConvertConcentration(
-          role.c50Nm! * 1e-6,
-          'mmol/L',
-          p.sim.displayUnit,
-          p.drug.molecularWeight,
-        );
-        if (convExact != null && convExact > 1e-9) {
-          c50 = convExact;
-        }
-      }
+      // 1 nM = 1e-6 mmol/L.
+      final c50 = tryConvertConcentration(
+        role.c50Nm! * 1e-6,
+        'mmol/L',
+        p.sim.displayUnit,
+        p.drug.molecularWeight,
+      );
+      if (c50 == null || !c50.isFinite || c50 <= 1e-9) continue;
+      final fu = role.fuPlasma ?? 1.0;
 
       if (role.role == CypRoleKind.inhibitor) {
-        final arr = inhibByPath.putIfAbsent(
-          role.pathway,
-          () => Float64List(n),
-        );
+        final arr = Float64List(n);
         var mbiState = 0.0;
         const tauMbiDecayH = 36.0;
         for (var i = 0; i < n; i++) {
           final t = grid[i];
-          final c = _interpList(p.sim.timeH, p.sim.concentrations, t);
-          final occ = c > 0 ? (c / (c + c50)).clamp(0.0, 1.0) : 0.0;
+          final cUnbound =
+              _interpList(p.sim.timeH, p.sim.concentrations, t) * fu;
+          final occ =
+              cUnbound > 0 ? (cUnbound / (cUnbound + c50)).clamp(0.0, 1.0) : 0.0;
           var val = role.tier.inhibitionMax * occ;
           if (role.mbi && i > 0) {
             final dt = grid[i] - grid[i - 1];
@@ -516,22 +596,23 @@ DynamicCypModulationProfile? computeDynamicCypModulation({
           } else {
             mbiState = val;
           }
-          if (val > arr[i]) arr[i] = val;
+          arr[i] = val.clamp(0.0, 0.98);
         }
+        inhibCurves
+            .putIfAbsent(role.pathway, () => [])
+            .add((groupId: p.groupId, values: arr));
       } else if (role.role == CypRoleKind.inducer) {
-        final arr = inducByPath.putIfAbsent(
-          role.pathway,
-          () => Float64List(n),
-        );
-        // Transcriptional nuclear-receptor enzyme induction builds & decays on a
-        // ~48 h enzyme turnover clock (preventing unrealistic instant 1-hour spikes
-        // while converging to steady state across 7–14 days of carbamazepine/rifampin).
+        final arr = Float64List(n);
+        // Transcriptional nuclear-receptor enzyme induction & de-induction
+        // operate on a ~96 h (~4-day time constant, ~95% at 12 days) clock.
         var indState = 0.0;
-        const tauIndH = 48.0;
+        const tauIndH = 96.0;
         for (var i = 0; i < n; i++) {
           final t = grid[i];
-          final c = _interpList(p.sim.timeH, p.sim.concentrations, t);
-          final occ = c > 0 ? (c / (c + c50)).clamp(0.0, 1.0) : 0.0;
+          final cUnbound =
+              _interpList(p.sim.timeH, p.sim.concentrations, t) * fu;
+          final occ =
+              cUnbound > 0 ? (cUnbound / (cUnbound + c50)).clamp(0.0, 1.0) : 0.0;
           final target = role.tier.inductionMax * occ;
           if (i == 0) {
             indState = target;
@@ -539,8 +620,11 @@ DynamicCypModulationProfile? computeDynamicCypModulation({
             final dt = grid[i] - grid[i - 1];
             indState = target + (indState - target) * math.exp(-dt / tauIndH);
           }
-          if (indState > arr[i]) arr[i] = indState;
+          arr[i] = indState;
         }
+        inducCurves
+            .putIfAbsent(role.pathway, () => [])
+            .add((groupId: p.groupId, values: arr));
       }
     }
   }
@@ -549,44 +633,93 @@ DynamicCypModulationProfile? computeDynamicCypModulation({
   final actMap = <String, Float64List>{};
 
   for (final v in relevantVictims) {
-    // Only apply dynamic cross-drug modulation from OTHER groups (self-clearance
-    // steady state is already baked into the victim's clinical half_life unless
-    // co-administered with another modulator).
     final clArr = Float64List(n)..fillRange(0, n, 1.0);
     final actArr = Float64List(n)..fillRange(0, n, 1.0);
-    var anyDeviation = false;
+    var anyClDeviation = false;
+    var anyActDeviation = false;
 
-    final hasExternalPerpOnPath = <CypPathway>{
-      for (final p in perpetrators)
-        if (p.groupId != v.groupId)
-          for (final r in p.roles) r.pathway,
-    };
-
+    final clearanceRoles = <CypRoleSpec>[];
+    final prodrugRoles = <CypRoleSpec>[];
     for (final r in v.roles) {
-      if (!hasExternalPerpOnPath.contains(r.pathway)) continue;
-      final inhArr = inhibByPath[r.pathway];
-      final indArr = inducByPath[r.pathway];
-      if (inhArr == null && indArr == null) continue;
-      final fm = r.effectiveFm.clamp(0.0, 1.0);
-
-      for (var i = 0; i < n; i++) {
-        final inh = inhArr != null ? inhArr[i] : 0.0;
-        final ind = indArr != null ? indArr[i] : 0.0;
-        if (r.prodrugActivation) {
-          final m = math.max(0.10, (1.0 - fm * inh) * (1.0 + 0.5 * fm * ind));
-          actArr[i] *= m;
-          if ((m - 1.0).abs() > 1e-3) anyDeviation = true;
-        } else {
-          final pathMult = math.max(0.08, (1.0 - inh) * (1.0 + ind));
-          final m = (1.0 - fm) + fm * pathMult;
-          clArr[i] *= m;
-          if ((m - 1.0).abs() > 1e-3) anyDeviation = true;
-        }
+      if (r.prodrugActivation) {
+        prodrugRoles.add(r);
+      } else {
+        clearanceRoles.add(r);
       }
     }
 
-    if (anyDeviation) {
+    // Normalize parallel clearance fm_r if sum > 1.0 so Rowland-Matin sum
+    // remains physically bounded.
+    var totalClearFm = 0.0;
+    for (final r in clearanceRoles) {
+      totalClearFm += r.effectiveFm.clamp(0.0, 1.0);
+    }
+    final fmNormScale = totalClearFm > 1.0 ? (1.0 / totalClearFm) : 1.0;
+    final residualNonCypFm = math.max(0.0, 1.0 - totalClearFm * fmNormScale);
+
+    // Helper: combine all EXTERNAL perpetrators (`p.groupId != v.groupId`) on `pw`.
+    ({double inh, double ind}) externalEffect(CypPathway pw, int i) {
+      var remActivity = 1.0;
+      final inhs = inhibCurves[pw];
+      if (inhs != null) {
+        for (final c in inhs) {
+          if (c.groupId == v.groupId) continue;
+          remActivity *= (1.0 - c.values[i]).clamp(0.02, 1.0);
+        }
+      }
+      final combinedInh = (1.0 - remActivity).clamp(0.0, 0.98);
+
+      var combinedInd = 0.0;
+      final inds = inducCurves[pw];
+      if (inds != null) {
+        for (final c in inds) {
+          if (c.groupId == v.groupId) continue;
+          combinedInd += c.values[i];
+        }
+      }
+      return (inh: combinedInh, ind: combinedInd.clamp(0.0, 8.0));
+    }
+
+    if (clearanceRoles.isNotEmpty) {
+      for (var i = 0; i < n; i++) {
+        var sumCl = residualNonCypFm;
+        for (final r in clearanceRoles) {
+          final fm = r.effectiveFm.clamp(0.0, 1.0) * fmNormScale;
+          final eff = externalEffect(r.pathway, i);
+          final pathMult = math.max(0.02, (1.0 - eff.inh) * (1.0 + eff.ind));
+          sumCl += fm * pathMult;
+        }
+        final clMult = math.max(0.05, sumCl);
+        clArr[i] = clMult;
+        if ((clMult - 1.0).abs() > 1e-3) anyClDeviation = true;
+      }
+    }
+
+    if (prodrugRoles.isNotEmpty) {
+      var totalProdFm = 0.0;
+      for (final r in prodrugRoles) {
+        totalProdFm += r.effectiveFm.clamp(0.0, 1.0);
+      }
+      final prodScale = totalProdFm > 1.0 ? (1.0 / totalProdFm) : 1.0;
+      final residualProdFm = math.max(0.0, 1.0 - totalProdFm * prodScale);
+      for (var i = 0; i < n; i++) {
+        var sumAct = residualProdFm;
+        for (final r in prodrugRoles) {
+          final fm = r.effectiveFm.clamp(0.0, 1.0) * prodScale;
+          final eff = externalEffect(r.pathway, i);
+          final pathMult = math.max(0.02, (1.0 - eff.inh) * (1.0 + 0.5 * eff.ind));
+          sumAct += fm * pathMult;
+        }
+        final actMult = math.max(0.05, sumAct);
+        actArr[i] = actMult;
+        if ((actMult - 1.0).abs() > 1e-3) anyActDeviation = true;
+      }
+    }
+
+    if (anyClDeviation) {
       clMap[v.groupId] = clArr;
+    }
+    if (anyActDeviation) {
       actMap[v.groupId] = actArr;
     }
   }
@@ -690,14 +823,18 @@ class CombinedDepressionTimeline {
   static const double unsafeThreshold = 0.85;
   static const double dangerThreshold = 1.15;
 
+  static const double synCautionThreshold = 0.85;
+  static const double synUnsafeThreshold = 1.00;
+  static const double synDangerThreshold = 1.45;
+
   final List<double> timeH;
 
   /// Linear weighted load `L(t) = sum_i w_i * e_i(t)`.
   final List<double> linearLoad;
 
   /// Supra-additive pre-Bötzinger respiratory hazard index (`0..3` scale,
-  /// capturing `2.2 * opioid * gabaTotal + 1.4 * alcohol * gaba` synergy from
-  /// Piru `EffectEngine.swift`).
+  /// capturing `2.4 * opioid * gabaTotal + 1.5 * alcohol * gaba` synergy while
+  /// keeping common therapeutic monotherapy below unsafe/danger).
   final List<double> synergisticDangerIndex;
 
   final double peakLinearLoad;
@@ -709,7 +846,8 @@ class CombinedDepressionTimeline {
 
   bool get hasMeaningfulLoad => severityBand != null;
   bool get depressantSafetyFlag =>
-      peakLinearLoad >= dangerThreshold || peakSynergisticIndex >= 1.25;
+      peakLinearLoad >= dangerThreshold ||
+      peakSynergisticIndex >= synDangerThreshold;
 }
 
 /// Computes the time-resolved [CombinedDepressionTimeline] from active [doses],
@@ -744,8 +882,10 @@ CombinedDepressionTimeline? evaluateCombinedCnsDepression({
 
   if (byDrug.isEmpty || !minDoseT.isFinite) return null;
 
-  final gridStart = minDoseT;
-  final gridEnd = math.min(gridStart + 72.0, maxDoseT + 36.0);
+  // Anchor the evaluation window to the most recent dose (`maxDoseT`) rather
+  // than `minDoseT + 72h`, so multi-day histories never clip today's overdose.
+  final gridEnd = maxDoseT + 36.0;
+  final gridStart = math.max(minDoseT, maxDoseT - 48.0);
   final grid = <double>[];
   for (var t = gridStart; t < gridEnd; t += stepH) {
     grid.add(t);
@@ -799,6 +939,11 @@ CombinedDepressionTimeline? evaluateCombinedCnsDepression({
       if (ec50 > 1e-9) pkModeled++;
     }
 
+    final tiers = getDosageTiers(drug);
+    final commonRefDose = (tiers != null && tiers.common > 0)
+        ? tiers.common
+        : (drug.parameters['common_dose_mg'] ?? 0.0);
+
     for (var i = 0; i < n; i++) {
       final t = grid[i];
       double engagement = 0.0;
@@ -810,12 +955,22 @@ CombinedDepressionTimeline? evaluateCombinedCnsDepression({
       } else if (eff != null && eff.timeH.isNotEmpty) {
         engagement = _interpList(eff.timeH, eff.intensity, t).clamp(0.0, 1.0);
       } else {
+        // Dose-scaled Hill fallback when neither PK nor EffectSeries is present:
+        // a 1x common dose yields peak ~0.50, and a 0.1x threshold dose yields ~0.09.
         final hl = (drug.parameters['half_life'] ?? 6.0).clamp(1.0, 48.0);
+        var relSum = 0.0;
         for (final d in entry.doses) {
           final dt = t - d.timestamp;
           if (dt >= 0 && dt <= hl * 6.0) {
-            engagement = math.max(engagement, math.exp(-math.ln2 * dt / hl));
+            final decay = math.exp(-math.ln2 * dt / hl);
+            final doseScale = commonRefDose > 0
+                ? (d.doseAmount / commonRefDose)
+                : 1.0;
+            relSum += doseScale * decay;
           }
+        }
+        if (relSum > 0) {
+          engagement = (relSum / (relSum + 1.0)).clamp(0.0, 1.0);
         }
       }
 
@@ -849,13 +1004,13 @@ CombinedDepressionTimeline? evaluateCombinedCnsDepression({
     final gaba = gabaTerm[i];
     final gabaTot = gaba + alc;
     final respRaw =
-        op +
-        0.55 * alc +
-        0.25 * gaba +
-        0.35 * otherTerm[i] +
-        2.2 * op * gabaTot +
-        1.4 * alc * gaba;
-    final dangerResp = 3.0 * (respRaw / (respRaw + 0.8));
+        0.45 * op +
+        0.30 * alc +
+        0.15 * gaba +
+        0.20 * otherTerm[i] +
+        2.4 * op * gabaTot +
+        1.5 * alc * gaba;
+    final dangerResp = respRaw > 0 ? 3.0 * (respRaw / (respRaw + 0.8)) : 0.0;
     synIndex[i] = dangerResp;
     if (linearLoad[i] > peakLin) {
       peakLin = linearLoad[i];
@@ -868,12 +1023,13 @@ CombinedDepressionTimeline? evaluateCombinedCnsDepression({
 
   DdiSeverity? band;
   if (peakLin >= CombinedDepressionTimeline.dangerThreshold ||
-      peakSyn >= 1.25) {
+      peakSyn >= CombinedDepressionTimeline.synDangerThreshold) {
     band = DdiSeverity.danger;
   } else if (peakLin >= CombinedDepressionTimeline.unsafeThreshold ||
-      peakSyn >= 0.90) {
+      peakSyn >= CombinedDepressionTimeline.synUnsafeThreshold) {
     band = DdiSeverity.unsafe;
-  } else if (peakLin >= CombinedDepressionTimeline.cautionThreshold) {
+  } else if (peakLin >= CombinedDepressionTimeline.cautionThreshold ||
+      peakSyn >= CombinedDepressionTimeline.synCautionThreshold) {
     band = DdiSeverity.caution;
   }
 

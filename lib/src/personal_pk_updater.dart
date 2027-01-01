@@ -9,6 +9,7 @@ import 'wearable_telemetry.dart';
 /// Convergence outcome of `PersonalPkMapUpdater` (`spec/10` §10.11).
 enum PersonalPkMapStatus {
   converged('converged'),
+  stalled('stalled'),
   maxIter('max_iter'),
   singular('singular'),
   noObservations('no_observations'),
@@ -36,6 +37,11 @@ class PersonalPkMapConfig {
     this.maxAbsEta = 1.1,
     this.maxAbsBaseOffset = 0.75,
     this.minExerciseMetMask = 2.8,
+    this.hrBucketMinutes = WearableTelemetryBounds.defaultHrBucketMinutes,
+    this.maxHrPointsPerSession =
+        WearableTelemetryBounds.defaultMaxHrPointsPerSession,
+    this.maxSessions = 28,
+    this.huberDeltaSigma = 3.5,
   });
 
   static const PersonalPkMapConfig standard = PersonalPkMapConfig();
@@ -57,6 +63,13 @@ class PersonalPkMapConfig {
   final double maxAbsEta;
   final double maxAbsBaseOffset;
   final double minExerciseMetMask;
+  final double hrBucketMinutes;
+  final int maxHrPointsPerSession;
+  final int maxSessions;
+
+  /// Soft Huber damping threshold (in standardized residual $\sigma$ units) so
+  /// isolated telemetry artifacts cannot hijack the Levenberg–Marquardt fit.
+  final double huberDeltaSigma;
 }
 
 /// One waking-day dosing and observation window fed to `PersonalPkMapUpdater`.
@@ -67,6 +80,7 @@ class PersonalPkSessionRecord {
     this.sleepProfile = const SleepHorizonProfile(),
     this.deltaHrPoints = const [],
     this.excludedExerciseHrCount = 0,
+    this.rejectedArtifactHrCount = 0,
     this.observedSleepOnsetTimeH,
     this.checkIns = const [],
     this.toleranceByGroupId,
@@ -77,6 +91,7 @@ class PersonalPkSessionRecord {
   final SleepHorizonProfile sleepProfile;
   final List<DeltaHeartRatePoint> deltaHrPoints;
   final int excludedExerciseHrCount;
+  final int rejectedArtifactHrCount;
   final double? observedSleepOnsetTimeH;
   final List<SubjectiveCheckInSample> checkIns;
   final Map<String, SubstanceToleranceState>? toleranceByGroupId;
@@ -92,6 +107,7 @@ class PersonalPkPosterior {
     required this.observationsUsed,
     required this.heartRateObservations,
     required this.excludedExerciseHrSamples,
+    this.rejectedArtifactHrSamples = 0,
     required this.sleepObservations,
     required this.checkInObservations,
     required this.checkInsUsed,
@@ -106,6 +122,7 @@ class PersonalPkPosterior {
   final int observationsUsed;
   final int heartRateObservations;
   final int excludedExerciseHrSamples;
+  final int rejectedArtifactHrSamples;
   final int sleepObservations;
   final int checkInObservations;
   final int checkInsUsed;
@@ -121,13 +138,27 @@ class PersonalPkPosterior {
 /// On-device damped Levenberg–Marquardt Empirical Bayes (MAP) personalization
 /// engine coupling wearable heart-rate, exercise masking, sleep onset, and
 /// subjective check-ins (`spec/10` §10.11; adapted from GPL-3.0 Piru
-/// `PersonalPKUpdater`).
+/// `PersonalPKUpdater.swift` commit `0cbcb99` with Huber outlier damping,
+/// fixed-length censored sleep hinge residuals, and honest stall reporting).
 class PersonalPkMapUpdater {
   const PersonalPkMapUpdater._();
 
+  /// Smooth Huber pseudo-residual mapping `r -> sign(r) * sqrt(2 * rho_H(r))`
+  /// so `0.5 * h(r)^2 == rho_H(r)` (exact quadratic for `|r| <= delta`, linear
+  /// loss growth for `|r| > delta`), preserving C1 smoothness for LM Jacobians.
+  static double _huberResidual(double r, double delta) {
+    if (!r.isFinite) return 0.0;
+    if (delta <= 0) return r;
+    final a = r.abs();
+    if (a <= delta) return r;
+    final val = math.sqrt(math.max(0.0, 2.0 * delta * (a - 0.5 * delta)));
+    return r >= 0 ? val : -val;
+  }
+
   /// Partitions continuous multi-day [doses] and [telemetry] into waking-day
-  /// [PersonalPkSessionRecord] windows while automatically masking exercise-
-  /// confounded heart-rate samples.
+  /// [PersonalPkSessionRecord] windows (capped to the most recent
+  /// [PersonalPkMapConfig.maxSessions]) while masking workouts, rejecting
+  /// biometric artifacts, and preventing double-matching of sleep bouts.
   static List<PersonalPkSessionRecord> partitionSessionsFromTelemetry({
     required List<DoseRecord> doses,
     required WearableTelemetryBundle telemetry,
@@ -149,7 +180,12 @@ class PersonalPkMapUpdater {
       dayGroups.putIfAbsent(anchors.dayStartH, () => []).add(d);
     }
 
-    final sortedDays = dayGroups.keys.toList()..sort();
+    var sortedDays = dayGroups.keys.toList()..sort();
+    if (config.maxSessions > 0 && sortedDays.length > config.maxSessions) {
+      sortedDays = sortedDays.sublist(sortedDays.length - config.maxSessions);
+    }
+
+    final claimedSleepIndices = <int>{};
     final sessions = <PersonalPkSessionRecord>[];
 
     for (final dayStartH in sortedDays) {
@@ -164,8 +200,6 @@ class PersonalPkMapUpdater {
         minSearchTimeH: sleepProfile.minSearchTimeH,
       );
 
-      // Include up to 48 h of prior carryover doses so multi-day steady-state
-      // or residual exposures contribute to today's curve.
       final windowDoses = [
         for (final d in activeDoses)
           if (d.timestamp >= anchors.wakeTimeH - 48.0 &&
@@ -179,25 +213,35 @@ class PersonalPkMapUpdater {
         startH: hrStart,
         endH: hrEnd,
         minMetMask: config.minExerciseMetMask,
+        bucketMinutes: config.hrBucketMinutes,
+        maxPoints: config.maxHrPointsPerSession,
       );
 
-      final matchedSleep = telemetry.matchConsolidatedSleepSession(
-        windowStartH: anchors.habitualBedTimeH - 3.0,
+      // Select the longest consolidated main sleep bout post-dose (avoiding
+      // early evening naps) and claim its index so adjacent days never double-
+      // count the same night's sleep.
+      final matchedSleep = telemetry.matchPrimarySleepSession(
+        windowStartH: math.max(focalT + 0.25, anchors.habitualBedTimeH - 3.0),
         windowEndH: anchors.habitualBedTimeH + 14.0,
+        excludeIndices: claimedSleepIndices,
       );
+      if (matchedSleep != null) {
+        claimedSleepIndices.add(matchedSleep.index);
+      }
 
-      final dayCheckIns = [
-        for (final ci in telemetry.checkIns)
-          if (ci.timestampH.isFinite &&
-              ci.timestampH >= hrStart &&
-              ci.timestampH <= hrEnd)
-            ci,
-      ];
+      final dayCheckIns = <SubjectiveCheckInSample>[];
+      for (final rawCi in telemetry.checkIns) {
+        final ci = rawCi.sanitize();
+        if (ci != null && ci.timestampH >= hrStart && ci.timestampH <= hrEnd) {
+          dayCheckIns.add(ci);
+        }
+      }
 
       if (cleanHr.points.isEmpty &&
           matchedSleep == null &&
           dayCheckIns.isEmpty &&
-          cleanHr.excludedExerciseCount == 0) {
+          cleanHr.excludedExerciseCount == 0 &&
+          cleanHr.rejectedArtifactCount == 0) {
         continue;
       }
 
@@ -208,7 +252,8 @@ class PersonalPkMapUpdater {
           sleepProfile: dayProfile,
           deltaHrPoints: cleanHr.points,
           excludedExerciseHrCount: cleanHr.excludedExerciseCount,
-          observedSleepOnsetTimeH: matchedSleep?.sleepOnsetTimeH,
+          rejectedArtifactHrCount: cleanHr.rejectedArtifactCount,
+          observedSleepOnsetTimeH: matchedSleep?.session.sleepOnsetTimeH,
           checkIns: dayCheckIns,
           toleranceByGroupId: toleranceByGroupId,
         ),
@@ -262,6 +307,10 @@ class PersonalPkMapUpdater {
       0,
       (acc, s) => acc + s.excludedExerciseHrCount,
     );
+    final totalRejectedArtifacts = sessions.fold<int>(
+      0,
+      (acc, s) => acc + s.rejectedArtifactHrCount,
+    );
 
     PersonalPkPosterior emptyResult(PersonalPkMapStatus status) =>
         PersonalPkPosterior(
@@ -275,6 +324,7 @@ class PersonalPkMapUpdater {
           observationsUsed: 0,
           heartRateObservations: 0,
           excludedExerciseHrSamples: totalExcludedEx,
+          rejectedArtifactHrSamples: totalRejectedArtifacts,
           sleepObservations: 0,
           checkInObservations: 0,
           checkInsUsed: 0,
@@ -342,12 +392,13 @@ class PersonalPkMapUpdater {
       );
 
       for (final s in ctx.sessions) {
-        final ciPts = [
-          for (final ci in s.checkIns)
-            if (ci.timestampH.isFinite &&
-                (ci.moodSigned != null || ci.focusSigned != null))
-              ci,
-        ];
+        final ciPts = <SubjectiveCheckInSample>[];
+        for (final rawCi in s.checkIns) {
+          final ci = rawCi.sanitize();
+          if (ci != null && (ci.moodSigned != null || ci.focusSigned != null)) {
+            ciPts.add(ci);
+          }
+        }
         if (ciPts.isEmpty) continue;
         final anchors = s.sleepProfile.resolveCycleAnchors(s.focalDoseTimeH);
         var maxCiT = anchors.habitualBedTimeH;
@@ -367,13 +418,13 @@ class PersonalPkMapUpdater {
         );
         for (final ci in ciPts) {
           final w = ci.prompted ? 1.0 : config.spontaneousWeight;
-          if (ci.moodSigned != null && ci.moodSigned!.isFinite) {
+          if (ci.moodSigned != null) {
             final pred = _interpUniform(tl.timeH, tl.moodDrive, ci.timestampH);
             sumMoodDiff += w * (ci.moodSigned! - pred);
             sumMoodW += w;
             nMood++;
           }
-          if (ci.focusSigned != null && ci.focusSigned!.isFinite) {
+          if (ci.focusSigned != null) {
             final pred = _interpUniform(tl.timeH, tl.focusDrive, ci.timestampH);
             sumFocusDiff += w * (ci.focusSigned! - pred);
             sumFocusW += w;
@@ -400,8 +451,6 @@ class PersonalPkMapUpdater {
     var converged = false;
     var status = PersonalPkMapStatus.maxIter;
 
-    // Two alternating passes decouple PK/PD random effects from constant
-    // Mood/Focus baseline offsets.
     for (var pass = 0; pass < 2; pass++) {
       var lambda = 0.05;
       r = _evaluateResiduals(
@@ -426,6 +475,14 @@ class PersonalPkMapUpdater {
           focusBase: focusBase,
           ctx: ctx,
         );
+        final gradNorm = math.sqrt(
+          jac.g[0] * jac.g[0] + jac.g[1] * jac.g[1] + jac.g[2] * jac.g[2],
+        );
+        if (gradNorm.isFinite && gradNorm < 1e-3) {
+          converged = true;
+          status = PersonalPkMapStatus.converged;
+          break;
+        }
         final hMat = [
           [jac.jtj[0][0] + lambda, jac.jtj[0][1], jac.jtj[0][2]],
           [jac.jtj[1][0], jac.jtj[1][1] + lambda, jac.jtj[1][2]],
@@ -434,6 +491,7 @@ class PersonalPkMapUpdater {
         final hInv = _invert3x3(hMat);
         if (hInv == null) {
           status = PersonalPkMapStatus.singular;
+          converged = false;
           break;
         }
         final g = jac.g;
@@ -455,7 +513,11 @@ class PersonalPkMapUpdater {
         final costCand = _halfSumSquares(rCand);
 
         if (costCand.isFinite && costCand < cost) {
-          final stepNorm = math.sqrt(d0 * d0 + d1 * d1 + d2 * d2);
+          final actualStep = math.sqrt(
+            (c0 - eta0) * (c0 - eta0) +
+                (c1 - eta1) * (c1 - eta1) +
+                (c2 - eta2) * (c2 - eta2),
+          );
           final relDrop = (cost - costCand) / math.max(1.0, cost);
           eta0 = c0;
           eta1 = c1;
@@ -463,7 +525,7 @@ class PersonalPkMapUpdater {
           r = rCand;
           cost = costCand;
           lambda = math.max(1e-4, lambda * 0.4);
-          if (stepNorm < 2e-3 || relDrop < 1e-4) {
+          if (actualStep < 2e-3 || relDrop < 1e-4) {
             converged = true;
             status = PersonalPkMapStatus.converged;
             break;
@@ -471,8 +533,20 @@ class PersonalPkMapUpdater {
         } else {
           lambda = math.min(100.0, lambda * 3.0);
           if (lambda >= 99.9) {
-            converged = true;
-            status = PersonalPkMapStatus.converged;
+            // Honest convergence status: damping hit ceiling without finding a
+            // descent step (plateau, bound, or non-finite region). Report
+            // converged only if gradient is genuinely small at an interior point.
+            final atBound =
+                eta0.abs() >= config.maxAbsEta - 1e-6 ||
+                eta1.abs() >= config.maxAbsEta - 1e-6 ||
+                eta2.abs() >= config.maxAbsEta - 1e-6;
+            if (!atBound && gradNorm.isFinite && gradNorm < 5e-2) {
+              converged = true;
+              status = PersonalPkMapStatus.converged;
+            } else {
+              converged = false;
+              status = PersonalPkMapStatus.stalled;
+            }
             break;
           }
         }
@@ -535,6 +609,7 @@ class PersonalPkMapUpdater {
       observationsUsed: finalEval.obsCount,
       heartRateObservations: finalEval.hrObs,
       excludedExerciseHrSamples: totalExcludedEx,
+      rejectedArtifactHrSamples: totalRejectedArtifacts,
       sleepObservations: finalEval.sleepObs,
       checkInObservations: finalEval.checkInObs,
       checkInsUsed: finalEval.checkInsUsed,
@@ -653,12 +728,17 @@ class PersonalPkMapUpdater {
     for (final s in ctx.sessions) {
       final hrPts = [
         for (final pt in s.deltaHrPoints)
-          if (pt.timestampH.isFinite && pt.deltaBpm.isFinite) pt,
+          if (pt.timestampH.isFinite &&
+              pt.deltaBpm.isFinite &&
+              pt.deltaBpm >= WearableTelemetryBounds.minDeltaHrBpm &&
+              pt.deltaBpm <= WearableTelemetryBounds.maxDeltaHrBpm)
+            pt,
       ];
-      final ciPts = [
-        for (final ci in s.checkIns)
-          if (ci.timestampH.isFinite) ci,
-      ];
+      final ciPts = <SubjectiveCheckInSample>[];
+      for (final rawCi in s.checkIns) {
+        final ci = rawCi.sanitize();
+        if (ci != null) ciPts.add(ci);
+      }
       final obsSleep =
           (s.observedSleepOnsetTimeH != null &&
               s.observedSleepOnsetTimeH!.isFinite)
@@ -704,7 +784,8 @@ class PersonalPkMapUpdater {
         final densityScale = math.min(1.0, math.sqrt(4.0 / hrPts.length));
         for (final pt in hrPts) {
           final pred = _interpUniform(tl.timeH, tl.deltaHrBpm, pt.timestampH);
-          res.add(((pred - pt.deltaBpm) / config.sigmaHrBpm) * densityScale);
+          final rawStd = (pred - pt.deltaBpm) / config.sigmaHrBpm;
+          res.add(_huberResidual(rawStd, config.huberDeltaSigma) * densityScale);
           obsCount++;
           hrObs++;
         }
@@ -717,48 +798,55 @@ class PersonalPkMapUpdater {
           params: ctx.sleepParams,
           focalDoseTimeH: s.focalDoseTimeH,
         );
-        if (!sh.censored) {
-          res.add((sh.onsetTimeH - obsSleep) / config.sigmaSleepHours);
-          obsCount++;
-          sleepObs++;
-        }
+        // Never drop the residual row on censoring: dropping rows creates an
+        // artificial incentive for LM to push etaCl into the censored zone and
+        // misaligns finite-difference Jacobian rows. Emit a fixed-position
+        // censored lower-bound hinge residual when sh.censored == true.
+        final rawSleepStd = sh.censored
+            ? math.max(0.0, sh.onsetTimeH - obsSleep) / config.sigmaSleepHours
+            : (sh.onsetTimeH - obsSleep) / config.sigmaSleepHours;
+        res.add(_huberResidual(rawSleepStd, config.huberDeltaSigma));
+        obsCount++;
+        sleepObs++;
       }
 
       for (final ci in ciPts) {
         final w = ci.prompted ? 1.0 : math.sqrt(config.spontaneousWeight);
         final prevCi = checkInObs;
 
-        if (ci.moodSigned != null && ci.moodSigned!.isFinite) {
+        if (ci.moodSigned != null) {
           final pred = _interpUniform(tl.timeH, tl.moodDrive, ci.timestampH);
-          res.add(((pred - ci.moodSigned!) / config.sigmaMoodSigned) * w);
+          final rawStd = (pred - ci.moodSigned!) / config.sigmaMoodSigned;
+          res.add(_huberResidual(rawStd, config.huberDeltaSigma) * w);
           obsCount++;
           checkInObs++;
-        } else if (ci.effectIntensity0To1 != null &&
-            ci.effectIntensity0To1!.isFinite) {
+        } else if (ci.effectIntensity0To1 != null) {
           final pred = _interpUniform(
             tl.timeH,
             tl.effectIntensity,
             ci.timestampH,
           );
-          res.add(
-            ((pred - ci.effectIntensity0To1!) / config.sigmaIntensity0To1) * w,
-          );
+          final rawStd =
+              (pred - ci.effectIntensity0To1!) / config.sigmaIntensity0To1;
+          res.add(_huberResidual(rawStd, config.huberDeltaSigma) * w);
           obsCount++;
           checkInObs++;
         }
 
-        if (ci.focusSigned != null && ci.focusSigned!.isFinite) {
+        if (ci.focusSigned != null) {
           final pred = _interpUniform(tl.timeH, tl.focusDrive, ci.timestampH);
-          res.add(((pred - ci.focusSigned!) / config.sigmaFocusSigned) * w);
+          final rawStd = (pred - ci.focusSigned!) / config.sigmaFocusSigned;
+          res.add(_huberResidual(rawStd, config.huberDeltaSigma) * w);
           obsCount++;
           checkInObs++;
-        } else if (ci.arousal0To1 != null && ci.arousal0To1!.isFinite) {
+        } else if (ci.arousal0To1 != null) {
           final pred = _interpUniform(
             tl.timeH,
             tl.autonomicWake,
             ci.timestampH,
           ).clamp(0.0, 1.0);
-          res.add(((pred - ci.arousal0To1!) / config.sigmaIntensity0To1) * w);
+          final rawStd = (pred - ci.arousal0To1!) / config.sigmaIntensity0To1;
+          res.add(_huberResidual(rawStd, config.huberDeltaSigma) * w);
           obsCount++;
           checkInObs++;
         }

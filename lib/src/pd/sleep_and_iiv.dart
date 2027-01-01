@@ -168,24 +168,34 @@ applyIndividualPkEffects({
   required Map<String, DrugRecord> drugsById,
   required List<DoseRecord> doses,
   required IndividualRandomEffects individual,
+  Map<String, IndividualRandomEffects>? individualByGroupId,
   Set<String>? onlyGroupIds,
 }) {
-  if (individual.etaCl.abs() < 1e-9 && individual.etaLag.abs() < 1e-9) {
+  IndividualRandomEffects indFor(String gid) =>
+      individualByGroupId?[gid] ?? individual;
+
+  final anyNonZero =
+      individual.etaCl.abs() >= 1e-9 ||
+      individual.etaLag.abs() >= 1e-9 ||
+      (individualByGroupId?.values.any(
+            (e) => e.etaCl.abs() >= 1e-9 || e.etaLag.abs() >= 1e-9,
+          ) ??
+          false);
+  if (!anyNonZero) {
     return (drugsById: drugsById, doses: doses);
   }
-  final clMult = individual.clMultiplier;
-  final lagMult = individual.lagMultiplier;
 
   final adjDrugs = <String, DrugRecord>{};
   for (final entry in drugsById.entries) {
     var dr = entry.value;
     final gid = resolveDrugGroupId(dr);
     if (onlyGroupIds == null || onlyGroupIds.contains(gid)) {
-      if ((clMult - 1.0).abs() > 1e-9) {
-        dr = scaleDrugClearance(dr, clMult);
+      final ind = indFor(gid);
+      if (ind.etaCl.abs() >= 1e-9) {
+        dr = scaleDrugClearance(dr, ind.clMultiplier);
       }
-      if (individual.etaLag.abs() > 1e-9) {
-        dr = _scaleDrugAbsorptionLag(dr, individual);
+      if (ind.etaLag.abs() >= 1e-9) {
+        dr = _scaleDrugAbsorptionLag(dr, ind);
       }
     }
     adjDrugs[entry.key] = dr;
@@ -193,131 +203,250 @@ applyIndividualPkEffects({
 
   // Oral baseline gastric-transit delay (~0.25 h fasted baseline) shifts by
   // `(exp(etaLag) - 1) * 0.25 h` even when no mealState was logged.
-  if (individual.etaLag.abs() < 1e-9) {
-    return (drugsById: adjDrugs, doses: doses);
+  final adjDoses = <DoseRecord>[];
+  for (final d in doses) {
+    final isOral =
+        d.route.isEmpty ||
+        d.route.toLowerCase() == 'oral' ||
+        d.route.toLowerCase() == 'po';
+    final dr = adjDrugs[d.drugId];
+    final gid = dr != null ? resolveDrugGroupId(dr) : null;
+    if (isOral &&
+        gid != null &&
+        (onlyGroupIds == null || onlyGroupIds.contains(gid))) {
+      final ind = indFor(gid);
+      if (ind.etaLag.abs() >= 1e-9) {
+        final shiftH = (ind.lagMultiplier - 1.0) * 0.25;
+        adjDoses.add(
+          DoseRecord(
+            doseId: d.doseId,
+            drugId: d.drugId,
+            doseAmount: d.doseAmount,
+            timestamp: d.timestamp + shiftH,
+            route: d.route,
+            inputUnit: d.inputUnit,
+            extras: d.extras,
+            memberId: d.memberId,
+          ),
+        );
+        continue;
+      }
+    }
+    adjDoses.add(d);
   }
-  final baseOralLagShiftH = (lagMult - 1.0) * 0.25;
-  final adjDoses = <DoseRecord>[
-    for (final d in doses)
-      if ((d.route.isEmpty ||
-              d.route.toLowerCase() == 'oral' ||
-              d.route.toLowerCase() == 'po') &&
-          (onlyGroupIds == null ||
-              (adjDrugs[d.drugId] != null &&
-                  onlyGroupIds.contains(
-                    resolveDrugGroupId(adjDrugs[d.drugId]!),
-                  ))))
-        DoseRecord(
-          doseId: d.doseId,
-          drugId: d.drugId,
-          doseAmount: d.doseAmount,
-          timestamp: d.timestamp + baseOralLagShiftH,
-          route: d.route,
-          inputUnit: d.inputUnit,
-          extras: d.extras,
-          memberId: d.memberId,
-        )
-      else
-        d,
-  ];
   return (drugsById: adjDrugs, doses: adjDoses);
 }
 
-/// Resolves [SleepPharmacologySpec] for [drug], honoring explicit dataset
-/// `sleep_pharmacology` (§30.18) and deriving mechanism-grounded defaults from
-/// receptor/DDI family when omitted.
-SleepPharmacologySpec resolveEffectiveSleepPharmacology(DrugRecord drug) {
-  if (drug.sleepPharmacology != null) return drug.sleepPharmacology!;
-
+SleepPharmacologySpec _defaultSleepPharmacology(DrugRecord drug) {
   final idLower = drug.drugId.toLowerCase();
   final nameLower = drug.name.toLowerCase();
   if (idLower.contains('melatonin') || nameLower.contains('melatonin')) {
+    // Melatonin acts via chronobiotic MT1/MT2 signaling, not GABAergic sedation.
     return const SleepPharmacologySpec(
+      wakeDrive: 0.0,
+      sedationDrive: 0.0,
+      adenosineBlockade: 0.0,
       melatoninDrive: 1.0,
-      sedationDrive: 0.20,
+      hrBpmAtEc50: 0.0,
     );
   }
   if (idLower.contains('caffeine') ||
       idLower.contains('theophylline') ||
       idLower.contains('theobromine')) {
+    // Caffeine delays sleep primarily via competitive A2A adenosine blockade
+    // (`adenosineBlockade: 0.85`), with minimal direct catecholaminergic wake
+    // drive (`0.08`) and modest resting HR shift (`+1.0 bpm` at EC50).
     return const SleepPharmacologySpec(
-      wakeDrive: 0.48,
+      wakeDrive: 0.08,
+      sedationDrive: 0.0,
       adenosineBlockade: 0.85,
-      hrBpmAtEc50: 4.5,
+      melatoninDrive: 0.0,
+      hrBpmAtEc50: 1.0,
+    );
+  }
+
+  final ddiClasses = classifyDrugDdiClasses(drug);
+  final ddi = ddiClasses.isNotEmpty ? ddiClasses.first : '';
+  bool hasClass(String c) => ddiClasses.contains(c);
+
+  if (hasClass('orexin_antagonist')) {
+    return const SleepPharmacologySpec(
+      wakeDrive: 0.0,
+      sedationDrive: 0.62,
+      adenosineBlockade: 0.0,
+      melatoninDrive: 0.0,
+      hrBpmAtEc50: 0.0,
+    );
+  }
+  if (hasClass('wakefulness_agent') ||
+      idLower.contains('modafinil') ||
+      nameLower.contains('modafinil')) {
+    // Modafinil/armodafinil promote wakefulness with far lower peripheral
+    // sympathomimetic HR drive than amphetamine-class stimulants.
+    return const SleepPharmacologySpec(
+      wakeDrive: 0.55,
+      sedationDrive: 0.0,
+      adenosineBlockade: 0.0,
+      melatoninDrive: 0.0,
+      hrBpmAtEc50: 3.0,
     );
   }
 
   final tolClass = resolveToleranceReceptorClass(drug);
-  final ddi = classifyDrugDdiGroup(drug) ?? '';
-
-  if (ddi == 'orexin_antagonist') {
-    return const SleepPharmacologySpec(sedationDrive: 0.95);
-  }
 
   return switch (tolClass) {
     ToleranceReceptorClass.adenosine => const SleepPharmacologySpec(
-      wakeDrive: 0.48,
+      wakeDrive: 0.08,
+      sedationDrive: 0.0,
       adenosineBlockade: 0.85,
-      hrBpmAtEc50: 4.5,
+      melatoninDrive: 0.0,
+      hrBpmAtEc50: 1.0,
     ),
     ToleranceReceptorClass.catecholamineStimulant =>
-      const SleepPharmacologySpec(wakeDrive: 1.00, hrBpmAtEc50: 15.0),
-    ToleranceReceptorClass.serotonergicReleaser =>
-      const SleepPharmacologySpec(wakeDrive: 0.92, hrBpmAtEc50: 19.0),
+      const SleepPharmacologySpec(
+        wakeDrive: 1.00,
+        sedationDrive: 0.0,
+        adenosineBlockade: 0.0,
+        melatoninDrive: 0.0,
+        hrBpmAtEc50: 15.0,
+      ),
+    ToleranceReceptorClass.serotonergicReleaser => const SleepPharmacologySpec(
+      wakeDrive: 0.92,
+      sedationDrive: 0.0,
+      adenosineBlockade: 0.0,
+      melatoninDrive: 0.0,
+      hrBpmAtEc50: 19.0,
+    ),
     ToleranceReceptorClass.psychedelic5ht2a => const SleepPharmacologySpec(
       wakeDrive: 0.82,
+      sedationDrive: 0.0,
+      adenosineBlockade: 0.0,
+      melatoninDrive: 0.0,
       hrBpmAtEc50: 9.0,
     ),
     ToleranceReceptorClass.gaba =>
-      (drug.modelType == ModelType.widmarkBac || ddi == 'alcohol')
-          ? const SleepPharmacologySpec(sedationDrive: 0.45, hrBpmAtEc50: 5.0)
+      (drug.modelType == ModelType.widmarkBac ||
+              hasClass('alcohol') ||
+              hasClass('alcohol_ghb'))
+          ? const SleepPharmacologySpec(
+              wakeDrive: 0.0,
+              sedationDrive: 0.45,
+              adenosineBlockade: 0.0,
+              melatoninDrive: 0.0,
+              hrBpmAtEc50: 5.0,
+            )
           : const SleepPharmacologySpec(
+              wakeDrive: 0.0,
               sedationDrive: 0.85,
+              adenosineBlockade: 0.0,
+              melatoninDrive: 0.0,
               hrBpmAtEc50: -2.0,
             ),
     ToleranceReceptorClass.muOpioid => const SleepPharmacologySpec(
+      wakeDrive: 0.0,
       sedationDrive: 0.55,
+      adenosineBlockade: 0.0,
+      melatoninDrive: 0.0,
       hrBpmAtEc50: -4.0,
     ),
     ToleranceReceptorClass.alpha2Delta => const SleepPharmacologySpec(
+      wakeDrive: 0.0,
       sedationDrive: 0.42,
+      adenosineBlockade: 0.0,
+      melatoninDrive: 0.0,
       hrBpmAtEc50: -1.5,
     ),
     ToleranceReceptorClass.nmdaAntagonist => const SleepPharmacologySpec(
       wakeDrive: 0.30,
-      sedationDrive: 0.25,
+      sedationDrive: 0.35,
+      adenosineBlockade: 0.0,
+      melatoninDrive: 0.0,
       hrBpmAtEc50: 8.0,
     ),
     ToleranceReceptorClass.cannabinoidCb1 => const SleepPharmacologySpec(
+      wakeDrive: 0.0,
       sedationDrive: 0.35,
+      adenosineBlockade: 0.0,
+      melatoninDrive: 0.0,
       hrBpmAtEc50: 12.0,
     ),
     ToleranceReceptorClass.nicotinic => const SleepPharmacologySpec(
       wakeDrive: 0.35,
+      sedationDrive: 0.0,
+      adenosineBlockade: 0.0,
+      melatoninDrive: 0.0,
       hrBpmAtEc50: 6.0,
     ),
     ToleranceReceptorClass.alpha2Agonist => const SleepPharmacologySpec(
+      wakeDrive: 0.0,
       sedationDrive: 0.60,
+      adenosineBlockade: 0.0,
+      melatoninDrive: 0.0,
       hrBpmAtEc50: -8.0,
     ),
     ToleranceReceptorClass.betaBlocker => const SleepPharmacologySpec(
+      wakeDrive: 0.0,
+      sedationDrive: 0.0,
+      adenosineBlockade: 0.0,
+      melatoninDrive: 0.0,
       hrBpmAtEc50: -10.0,
     ),
-    ToleranceReceptorClass.unknown => switch (ddi) {
-      'sedating_antihistamine' ||
-      'sedating_antidepressant' ||
-      'antipsychotic' ||
-      'muscle_relaxant' => const SleepPharmacologySpec(
-        sedationDrive: 0.65,
-        hrBpmAtEc50: -2.0,
-      ),
-      'stimulant' || 'cathinone' || 'cocaine' => const SleepPharmacologySpec(
-        wakeDrive: 0.95,
-        hrBpmAtEc50: 16.0,
-      ),
-      _ => const SleepPharmacologySpec(),
-    },
+    ToleranceReceptorClass.unknown =>
+      // Anticholinergic / H1 / alpha-1 sedatives (quetiapine, diphenhydramine,
+      // mirtazapine, TCAs) produce modest reflex/anticholinergic HR elevation
+      // rather than bradycardia.
+      (hasClass('sedating_antihistamine') ||
+              hasClass('sedating_antidepressant') ||
+              hasClass('antipsychotic'))
+          ? const SleepPharmacologySpec(
+              wakeDrive: 0.0,
+              sedationDrive: 0.65,
+              adenosineBlockade: 0.0,
+              melatoninDrive: 0.0,
+              hrBpmAtEc50: 3.5,
+            )
+          : hasClass('muscle_relaxant')
+          ? const SleepPharmacologySpec(
+              wakeDrive: 0.0,
+              sedationDrive: 0.55,
+              adenosineBlockade: 0.0,
+              melatoninDrive: 0.0,
+              hrBpmAtEc50: -1.0,
+            )
+          : (ddi == 'stimulant' || ddi == 'cathinone' || ddi == 'cocaine')
+          ? const SleepPharmacologySpec(
+              wakeDrive: 0.95,
+              sedationDrive: 0.0,
+              adenosineBlockade: 0.0,
+              melatoninDrive: 0.0,
+              hrBpmAtEc50: 16.0,
+            )
+          : const SleepPharmacologySpec(
+              wakeDrive: 0.0,
+              sedationDrive: 0.0,
+              adenosineBlockade: 0.0,
+              melatoninDrive: 0.0,
+              hrBpmAtEc50: 0.0,
+            ),
   };
+}
+
+/// Resolves [SleepPharmacologySpec] for [drug], merging any explicitly set
+/// fields in `drug.sleepPharmacology` (§30.18) field-by-field onto
+/// mechanism-grounded defaults so partial overrides (e.g. `iiv` only) never
+/// zero out omitted channels.
+SleepPharmacologySpec resolveEffectiveSleepPharmacology(DrugRecord drug) {
+  final base = _defaultSleepPharmacology(drug);
+  final ov = drug.sleepPharmacology;
+  if (ov == null) return base;
+  return SleepPharmacologySpec(
+    wakeDrive: ov.wakeDrive ?? base.effectiveWakeDrive,
+    sedationDrive: ov.sedationDrive ?? base.effectiveSedationDrive,
+    adenosineBlockade: ov.adenosineBlockade ?? base.effectiveAdenosineBlockade,
+    melatoninDrive: ov.melatoninDrive ?? base.effectiveMelatoninDrive,
+    hrBpmAtEc50: ov.hrBpmAtEc50 ?? base.effectiveHrBpmAtEc50,
+    iiv: ov.iiv ?? base.iiv,
+  );
 }
 
 /// Coupled pharmacodynamic, autonomic ($\Delta\text{HR}$), and sleep-drive
@@ -381,6 +510,7 @@ AutonomicAndSleepTimeline simulateAutonomicAndSleepTimeline({
   double? weightKg,
   UserPhysiology? physiology,
   IndividualRandomEffects individual = IndividualRandomEffects.population,
+  Map<String, IndividualRandomEffects>? individualByGroupId,
   Map<String, SubstanceToleranceState>? toleranceByGroupId,
   double? gridStartH,
   double? gridEndH,
@@ -408,6 +538,7 @@ AutonomicAndSleepTimeline simulateAutonomicAndSleepTimeline({
     drugsById: drugsById,
     doses: doses,
     individual: individual,
+    individualByGroupId: individualByGroupId,
   );
   final pkList = simulatePk(
     doses: adjusted.doses,
@@ -453,8 +584,6 @@ AutonomicAndSleepTimeline simulateAutonomicAndSleepTimeline({
   final gabaTerm = Float64List(n);
   final otherDepTerm = Float64List(n);
 
-  final ec50IndMult = individual.ec50Multiplier;
-
   for (final sim in pkList) {
     DrugRecord? drug;
     for (final dr in adjusted.drugsById.values) {
@@ -472,21 +601,22 @@ AutonomicAndSleepTimeline simulateAutonomicAndSleepTimeline({
     );
     if (baseEc50 <= 1e-9) continue;
 
+    final groupInd = individualByGroupId?[sim.groupId] ?? individual;
+    final ec50IndMult = groupInd.ec50Multiplier;
     final tolState = toleranceByGroupId?[sim.groupId];
-    final tolMult = tolState != null
-        ? math.max(tolState.ec50Multiplier, tolState.layeredShiftFactor)
-        : 1.0;
-    // Autonomic pressor / HR tolerance blunts much less than subjective effect
-    // (mirrors SafetyEndpointParams.cardiovascular ~0.35 weight).
-    final safetyTolMult = tolState?.safetyShiftFactor ?? (1.0 + 0.35 * (tolMult - 1.0));
-
-    final effEc50 = baseEc50 * ec50IndMult * tolMult;
-    final autEc50 = baseEc50 * ec50IndMult * safetyTolMult;
-    // Central LC-NE arousal operates at ~0.35x peripheral autonomic EC50 so
-    // late low-concentration stimulant tails still delay sleep onset.
-    final centralEc50 = autEc50 * 0.35;
-
     final sleepSpec = resolveEffectiveSleepPharmacology(drug);
+    final wakeDrive = sleepSpec.effectiveWakeDrive;
+    final sedDrive = sleepSpec.effectiveSedationDrive;
+    final a2aBlock = sleepSpec.effectiveAdenosineBlockade;
+    final melDrive = sleepSpec.effectiveMelatoninDrive;
+    final hrBpm = sleepSpec.effectiveHrBpmAtEc50;
+
+    final tolClass = resolveToleranceReceptorClass(drug);
+    final isNmdaCrossover =
+        tolClass == ToleranceReceptorClass.nmdaAntagonist &&
+        wakeDrive > 0 &&
+        sedDrive > 0;
+
     final depFam = classifyDepressantMechanism(drug);
     final isAlcOrGhb =
         drug.modelType == ModelType.widmarkBac ||
@@ -498,6 +628,17 @@ AutonomicAndSleepTimeline simulateAutonomicAndSleepTimeline({
       final c = _interpCurve(sim.timeH, sim.effectiveConcentrations, t);
       if (c <= 1e-12) continue;
 
+      // Causal, single-source time-resolved tolerance shift S(t) & S_safe(t):
+      // never applies end-of-horizon scalar tolerance retroactively to early doses.
+      final tolMult = tolState?.interpolateShiftFactor(t) ?? 1.0;
+      final safetyTolMult = tolState?.interpolateSafetyShiftFactor(t) ?? 1.0;
+
+      final effEc50 = baseEc50 * ec50IndMult * tolMult;
+      final autEc50 = baseEc50 * ec50IndMult * safetyTolMult;
+      // Central LC-NE arousal operates at ~0.35x peripheral autonomic EC50 so
+      // late low-concentration stimulant tails still delay sleep onset.
+      final centralEc50 = autEc50 * 0.35;
+
       final occEff = (c / (c + effEc50)).clamp(0.0, 1.0);
       final occAut = (c / (c + autEc50)).clamp(0.0, 1.0);
       final occCen = (c / (c + centralEc50)).clamp(0.0, 1.0);
@@ -506,29 +647,41 @@ AutonomicAndSleepTimeline simulateAutonomicAndSleepTimeline({
         intArr[i] = occEff;
       }
 
-      if (sleepSpec.wakeDrive > 0) {
-        autWake[i] += sleepSpec.wakeDrive * occAut;
-        cenWake[i] += sleepSpec.wakeDrive * occCen;
-        focusArr[i] += sleepSpec.wakeDrive * occEff;
-        moodArr[i] += 0.65 * sleepSpec.wakeDrive * occEff;
+      if (isNmdaCrossover) {
+        // Biphasic NMDA dissociative profile: low occupancy (< 0.5) is modestly
+        // alerting; high occupancy shifts predominantly toward sedation.
+        final wakeWeight = (1.0 - occEff).clamp(0.0, 1.0);
+        final sedWeight = (occEff * occEff).clamp(0.0, 1.0);
+        autWake[i] += wakeDrive * wakeWeight * occAut;
+        cenWake[i] += wakeDrive * wakeWeight * occCen;
+        sedArr[i] += sedDrive * sedWeight * occEff;
+        focusArr[i] -= 0.35 * sedDrive * occEff;
+        moodArr[i] += 0.35 * occEff;
+      } else {
+        if (wakeDrive > 0) {
+          autWake[i] += wakeDrive * occAut;
+          cenWake[i] += wakeDrive * occCen;
+          focusArr[i] += wakeDrive * occEff;
+          moodArr[i] += 0.65 * wakeDrive * occEff;
+        }
+        if (sedDrive > 0) {
+          sedArr[i] += sedDrive * occEff;
+          focusArr[i] -= 0.45 * sedDrive * occEff;
+          moodArr[i] += 0.25 * sedDrive * occEff;
+        }
       }
-      if (sleepSpec.sedationDrive > 0) {
-        sedArr[i] += sleepSpec.sedationDrive * occEff;
-        focusArr[i] -= 0.45 * sleepSpec.sedationDrive * occEff;
-        moodArr[i] += 0.25 * sleepSpec.sedationDrive * occEff;
-      }
-      if (sleepSpec.adenosineBlockade > 0) {
+      if (a2aBlock > 0) {
         // Competitive A2A blockade saturates in [0, 1].
-        final block = (sleepSpec.adenosineBlockade * occAut).clamp(0.0, 1.0);
+        final block = (a2aBlock * occAut).clamp(0.0, 1.0);
         a2aArr[i] = 1.0 - (1.0 - a2aArr[i]) * (1.0 - block);
       }
-      if (sleepSpec.melatoninDrive > 0) {
-        final mel = (sleepSpec.melatoninDrive * occEff).clamp(0.0, 1.0);
+      if (melDrive > 0) {
+        final mel = (melDrive * occEff).clamp(0.0, 1.0);
         melArr[i] = 1.0 - (1.0 - melArr[i]) * (1.0 - mel);
       }
-      if (sleepSpec.hrBpmAtEc50.abs() > 1e-9) {
-        // At C == autEc50, occAut == 0.5 -> 2 * 0.5 * hrBpmAtEc50 == hrBpmAtEc50.
-        dHrArr[i] += sleepSpec.hrBpmAtEc50 * 2.0 * occAut;
+      if (hrBpm.abs() > 1e-9) {
+        // At C == autEc50, occAut == 0.5 -> 2 * 0.5 * hrBpm == hrBpm.
+        dHrArr[i] += hrBpm * 2.0 * occAut;
       }
 
       if (depFam != null) {
@@ -557,13 +710,17 @@ AutonomicAndSleepTimeline simulateAutonomicAndSleepTimeline({
     final op = opTerm[i];
     final alc = alcTerm[i];
     final gaba = gabaTerm[i];
+    // Recalibrated pre-Bötzinger respiratory depression index: single common
+    // monotherapy stays below unsafe/danger (`~0.66`), while supratherapeutic
+    // opioid monotherapy (`>= 1.00`) and opioid+GABA / alcohol+BZD synergy
+    // (`>= 1.45`) cross into unsafe/danger.
     final respRaw =
-        op +
-        0.55 * alc +
-        0.25 * gaba +
-        0.35 * otherDepTerm[i] +
-        2.2 * op * (gaba + alc) +
-        1.4 * alc * gaba;
+        0.45 * op +
+        0.30 * alc +
+        0.15 * gaba +
+        0.20 * otherDepTerm[i] +
+        2.4 * op * (gaba + alc) +
+        1.5 * alc * gaba;
     respDanger[i] = respRaw > 0 ? 3.0 * (respRaw / (respRaw + 0.8)) : 0.0;
   }
 
@@ -583,8 +740,10 @@ AutonomicAndSleepTimeline simulateAutonomicAndSleepTimeline({
   );
 }
 
-/// Physiological constants of the Borbély Two-Process Sleep Model
-/// (Borbély 1982; Daan, Beersma & Borbély 1984; GPL-3.0 Piru `SleepHorizon`).
+/// Constants of the Borbély-inspired Two-Process Sleep Horizon heuristic
+/// (adapted from GPL-3.0 Piru `0cbcb99` `SleepHorizon`; inspired by Borbély
+/// 1982 / Daan et al. 1984, using wake-only Process S, heuristic `circAmp =
+/// 0.16`, and self-calibrated `thetaSleep` anchored to habitual bedtime).
 class SleepHorizonParams {
   const SleepHorizonParams({
     this.tauRiseHours = 18.2,
@@ -738,6 +897,8 @@ class BandedSleepHorizonEstimate {
     required this.delayP10Hours,
     required this.delayP50Hours,
     required this.delayP90Hours,
+    this.censoredFraction = 0.0,
+    this.p90Censored = false,
   });
 
   final SleepHorizonEstimate median;
@@ -751,10 +912,18 @@ class BandedSleepHorizonEstimate {
   final double delayP50Hours;
   final double delayP90Hours;
 
+  /// Quadrature probability mass whose predicted sleep onset exceeded the
+  /// simulated timeline horizon (right-censored).
+  final double censoredFraction;
+
+  /// `true` when the 90th-percentile bound falls inside the right-censored
+  /// tail (`censoredFraction >= 0.10` or `median.censored`).
+  final bool p90Censored;
+
   double get bandWidthHours => math.max(0.0, onsetP90TimeH - onsetP10TimeH);
 }
 
-/// Borbély Two-Process Sleep Horizon engine (`spec/10` §10.11).
+/// Borbély-inspired Two-Process Sleep Horizon engine (`spec/10` §10.11).
 class SleepHorizonEngine {
   const SleepHorizonEngine._();
 
@@ -937,7 +1106,7 @@ class SleepHorizonEngine {
       habitualBedClockHour: profile.habitualBedClockHour,
       delayHours: delay,
       censored: censored,
-      depressantSafetyFlag: maxResp >= 1.25,
+      depressantSafetyFlag: maxResp >= 1.45,
       maxSynergisticRespDanger: maxResp,
       feelingClearTimeH: feelingClearH,
       autonomicClearTimeH: autonomicClearH,
@@ -945,7 +1114,8 @@ class SleepHorizonEngine {
   }
 
   /// Computes [BandedSleepHorizonEstimate] (10th / 50th / 90th percentile sleep
-  /// onset & delay) from a 27-point quadrature [BandedAutonomicTimeline].
+  /// onset & delay) from a 27-point Gauss-Hermite quadrature
+  /// [BandedAutonomicTimeline].
   static BandedSleepHorizonEstimate computeBanded({
     required BandedAutonomicTimeline banded,
     SleepHorizonProfile profile = const SleepHorizonProfile(),
@@ -970,6 +1140,16 @@ class SleepHorizonEngine {
           weight: run.weight,
         ),
     ];
+
+    var totalW = 0.0;
+    var censoredW = 0.0;
+    for (final r in runEstimates) {
+      totalW += r.weight;
+      if (r.est.censored) censoredW += r.weight;
+    }
+    final censoredFrac =
+        totalW > 0 ? (censoredW / totalW).clamp(0.0, 1.0) : 0.0;
+    final p90Censored = median.censored || censoredFrac >= 0.10;
 
     final onsetTimePairs = [
       for (final r in runEstimates) (r.est.onsetTimeH, r.weight),
@@ -1011,27 +1191,43 @@ class SleepHorizonEngine {
         median.delayHours,
         weightedMidpointQuantile(delayPairs, 0.90),
       ),
+      censoredFraction: censoredFrac,
+      p90Censored: p90Censored,
     );
   }
 }
 
-/// Smooth midpoint-CDF linear interpolation over sorted `(value, weight)` pairs
-/// (mirrors Piru `EffectEngine.weightedQuantile`).
+/// Smooth midpoint-CDF linear interpolation over sorted `(value, weight)` pairs.
+///
+/// Merges tied consecutive values (`|v_i - v_{i-1}| <= 1e-12`) by summing their
+/// probability mass before computing midpoints, guaranteeing exact symmetry
+/// (`q(0.10) == -q(0.90)` for symmetric discrete distributions).
 double weightedMidpointQuantile(
   List<(double, double)> sortedPairs,
   double quantile,
 ) {
   if (sortedPairs.isEmpty) return 0.0;
+  final merged = <(double, double)>[];
   var totalW = 0.0;
   for (final p in sortedPairs) {
-    totalW += p.$2;
+    final w = p.$2.isFinite && p.$2 > 0 ? p.$2 : 0.0;
+    if (w <= 0) continue;
+    totalW += w;
+    if (merged.isNotEmpty && (p.$1 - merged.last.$1).abs() <= 1e-12) {
+      merged[merged.length - 1] = (merged.last.$1, merged.last.$2 + w);
+    } else {
+      merged.add((p.$1, w));
+    }
   }
-  final target = quantile.clamp(0.0, 1.0) * (totalW > 0 ? totalW : 1.0);
+  if (merged.isEmpty) return sortedPairs.first.$1;
+  if (merged.length == 1) return merged.first.$1;
+
+  final target = quantile.clamp(0.0, 1.0) * totalW;
   var prevMid = 0.0;
-  var prevVal = sortedPairs.first.$1;
+  var prevVal = merged.first.$1;
   var cum = 0.0;
-  for (var idx = 0; idx < sortedPairs.length; idx++) {
-    final pair = sortedPairs[idx];
+  for (var idx = 0; idx < merged.length; idx++) {
+    final pair = merged[idx];
     final mid = cum + 0.5 * pair.$2;
     if (mid >= target) {
       if (idx == 0) return pair.$1;
@@ -1042,7 +1238,7 @@ double weightedMidpointQuantile(
     prevVal = pair.$1;
     cum += pair.$2;
   }
-  return sortedPairs.last.$1;
+  return merged.last.$1;
 }
 
 /// P10 / P50 / P90 prediction band over a time grid `timeH`.
@@ -1072,7 +1268,7 @@ class BandedPkSimulationOutput {
   final InterIndividualVariabilitySpec uncertaintySd;
 }
 
-/// 27-point quadrature result over `AutonomicAndSleepTimeline`.
+/// 27-point Gauss-Hermite quadrature result over `AutonomicAndSleepTimeline`.
 class BandedAutonomicTimeline {
   const BandedAutonomicTimeline({
     required this.median,
@@ -1091,13 +1287,17 @@ class BandedAutonomicTimeline {
   final List<({AutonomicAndSleepTimeline timeline, double weight})> weightedRuns;
 }
 
-const double _kQuadZ = 1.2816;
+/// Exact 3-point Gauss-Hermite nodes and weights for standard normal `N(0, 1)`:
+///   nodes `z = [-sqrt(3), 0, +sqrt(3)]`, weights `w = [1/6, 2/3, 1/6]`.
+/// Preserves exact mean `0`, variance `1.0`, skewness `0`, and kurtosis `3.0`
+/// (exact 1D variance = 1.0, exact 3D variance = 3.0).
+const double _kQuadZ = 1.7320508075688772; // sqrt(3)
 const List<double> _kQuadPts = [-_kQuadZ, 0.0, _kQuadZ];
-const List<double> _kQuadWts = [0.25, 0.50, 0.25];
+const List<double> _kQuadWts = [1.0 / 6.0, 2.0 / 3.0, 1.0 / 6.0];
 
 /// Propagates PK inter-individual variability `(omega_CL, omega_lag)` (or shrunk
 /// MAP posterior SDs) into smooth P10 / P50 / P90 plasma concentration ribbons
-/// via deterministic 9-point quadrature.
+/// via deterministic 9-point Gauss-Hermite quadrature.
 List<BandedPkSimulationOutput> simulatePkWithIivBands({
   required List<DoseRecord> doses,
   required Map<String, DrugRecord> drugsById,
@@ -1121,6 +1321,12 @@ List<BandedPkSimulationOutput> simulatePkWithIivBands({
     onlyGroupIds: onlyGroupIds,
   );
   if (medianList.isEmpty) return const [];
+
+  // When multiple active drugs share CYP roles, keep full co-medication context
+  // on quadrature nodes so dynamic CYP modulation is preserved instead of
+  // silently disappearing on non-median nodes.
+  final activeDrugsWithCyp = medianList.length >= 2 &&
+      drugsById.values.any((dr) => dr.cypRoles.isNotEmpty);
 
   final out = <BandedPkSimulationOutput>[];
   for (final med in medianList) {
@@ -1151,20 +1357,28 @@ List<BandedPkSimulationOutput> simulatePkWithIivBands({
         final nodeAdj = applyIndividualPkEffects(
           drugsById: drugsById,
           doses: doses,
-          individual: nodeInd,
-          onlyGroupIds: {med.groupId},
+          individual: individual,
+          individualByGroupId: {med.groupId: nodeInd},
+          onlyGroupIds: activeDrugsWithCyp ? null : {med.groupId},
         );
         final nodeSims = simulatePk(
           doses: nodeAdj.doses,
           drugsById: nodeAdj.drugsById,
           weightKg: weightKg,
           physiology: physiology,
-          onlyGroupIds: {med.groupId},
+          onlyGroupIds: activeDrugsWithCyp ? null : {med.groupId},
         );
-        if (nodeSims.isEmpty) {
+        SimulationOutput? matchedSim;
+        for (final ns in nodeSims) {
+          if (ns.groupId == med.groupId) {
+            matchedSim = ns;
+            break;
+          }
+        }
+        if (matchedSim == null) {
           runs.add((concOnMedGrid: med.concentrations, weight: w));
         } else {
-          final ns = nodeSims.first;
+          final ns = matchedSim;
           final aligned = List<double>.generate(
             med.timeH.length,
             (i) => _interpCurve(ns.timeH, ns.concentrations, med.timeH[i]),
@@ -1204,7 +1418,8 @@ List<BandedPkSimulationOutput> simulatePkWithIivBands({
 /// Propagates 3D PK/PD inter-individual variability `(omega_CL, omega_lag,
 /// omega_EC50)` (or shrunk MAP posterior SDs) into smooth P10 / P50 / P90
 /// effect, $\Delta\text{HR}$, and wakefulness ribbons via deterministic
-/// 27-point quadrature.
+/// 27-point Gauss-Hermite quadrature, applying each active substance group's
+/// own `sleep_pharmacology.iiv` when [posteriorSd] is omitted.
 BandedAutonomicTimeline simulateAutonomicWithIivBands({
   required List<DoseRecord> doses,
   required Map<String, DrugRecord> drugsById,
@@ -1217,16 +1432,21 @@ BandedAutonomicTimeline simulateAutonomicWithIivBands({
   double? gridEndH,
   double stepH = 0.25,
 }) {
-  InterIndividualVariabilitySpec? firstDrugIiv;
+  final sdByGroup = <String, InterIndividualVariabilitySpec>{};
+  InterIndividualVariabilitySpec? representativeSd;
   for (final d in doses) {
     final dr = resolveAlias(d.drugId, drugsById);
-    if (dr?.sleepPharmacology?.iiv != null) {
-      firstDrugIiv = dr!.sleepPharmacology!.iiv;
-      break;
-    }
+    if (dr == null) continue;
+    final gid = resolveDrugGroupId(dr);
+    final gSd =
+        posteriorSd ??
+        dr.sleepPharmacology?.iiv ??
+        InterIndividualVariabilitySpec.standard;
+    sdByGroup.putIfAbsent(gid, () => gSd);
+    representativeSd ??= gSd;
   }
   final sd =
-      posteriorSd ?? firstDrugIiv ?? InterIndividualVariabilitySpec.standard;
+      posteriorSd ?? representativeSd ?? InterIndividualVariabilitySpec.standard;
 
   final median = simulateAutonomicAndSleepTimeline(
     doses: doses,
@@ -1268,12 +1488,22 @@ BandedAutonomicTimeline simulateAutonomicWithIivBands({
           etaLag: individual.etaLag + _kQuadPts[b] * sd.omegaLag,
           etaEc50: individual.etaEc50 + _kQuadPts[c] * sd.omegaEc50,
         );
+        final nodeByGroup = <String, IndividualRandomEffects>{
+          for (final entry in sdByGroup.entries)
+            entry.key: individual.copyWith(
+              etaCl: individual.etaCl + _kQuadPts[a] * entry.value.omegaCl,
+              etaLag: individual.etaLag + _kQuadPts[b] * entry.value.omegaLag,
+              etaEc50:
+                  individual.etaEc50 + _kQuadPts[c] * entry.value.omegaEc50,
+            ),
+        };
         final nodeTl = simulateAutonomicAndSleepTimeline(
           doses: doses,
           drugsById: drugsById,
           weightKg: weightKg,
           physiology: physiology,
           individual: nodeInd,
+          individualByGroupId: nodeByGroup,
           toleranceByGroupId: toleranceByGroupId,
           gridStartH: tStart,
           gridEndH: tEnd,

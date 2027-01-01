@@ -1289,6 +1289,93 @@ List<ActiveDdiWarning> _aggregateEvaluatedPairs(
   return out;
 }
 
+double _cypPersistenceTailH(DrugRecord drug) {
+  var tail = 0.0;
+  for (final r in drug.cypRoles) {
+    if (r.role == CypRoleKind.inducer && r.pathway.isInducible) {
+      if (tail < 336.0) tail = 336.0;
+    } else if (r.role == CypRoleKind.inhibitor && r.mbi) {
+      if (tail < 168.0) tail = 168.0;
+    }
+  }
+  return tail;
+}
+
+bool _isCypMechanism(String? mech) =>
+    mech == 'cyp_metabolic' || mech == 'cyp_efficacy_loss';
+
+String _unorderedPairKey(String a, String b) =>
+    a.compareTo(b) <= 0 ? '$a::$b' : '$b::$a';
+
+/// Merges class-matrix DDI warnings with directional mechanistic CYP warnings
+/// while deduplicating overlapping `cyp_metabolic` / `cyp_efficacy_loss` hits
+/// for the same unordered drug pair. Orthogonal mechanisms (e.g. serotonin
+/// syndrome alongside CYP2D6 prodrug blockade) are always preserved.
+List<ActiveDdiWarning> _mergeAndDeduplicateCypWarnings(
+  List<ActiveDdiWarning> classWarnings,
+  List<ActiveDdiWarning> cypWarnings,
+) {
+  if (cypWarnings.isEmpty) return classWarnings;
+  if (classWarnings.isEmpty) return cypWarnings;
+
+  // Index pairwise class-matrix CYP warnings by unordered drug pair.
+  final classCypByPair = <String, List<int>>{};
+  for (var i = 0; i < classWarnings.length; i++) {
+    final w = classWarnings[i];
+    if (!_isCypMechanism(w.mechanism)) continue;
+    if (w.participants.length > 2) continue;
+    final key = _unorderedPairKey(w.drugAId, w.drugBId);
+    classCypByPair.putIfAbsent(key, () => []).add(i);
+  }
+
+  final suppressedClassIndices = <int>{};
+  final keptCyp = <ActiveDdiWarning>[];
+
+  for (final cw in cypWarnings) {
+    final key = _unorderedPairKey(cw.drugAId, cw.drugBId);
+    final matchingClassIdxs = classCypByPair[key];
+    if (matchingClassIdxs == null || matchingClassIdxs.isEmpty) {
+      keptCyp.add(cw);
+      continue;
+    }
+
+    // Check if an existing curated class-matrix CYP card already covers this
+    // same polarity at equal or higher severity.
+    var coveredByCurated = false;
+    final cwRank = _kSeverityRank[cw.severity] ?? 0;
+    for (final idx in matchingClassIdxs) {
+      final mw = classWarnings[idx];
+      final mwRank = _kSeverityRank[mw.severity] ?? 0;
+      final samePolarity = mw.mechanism == cw.mechanism;
+      if (samePolarity && mwRank >= cwRank) {
+        coveredByCurated = true;
+      } else if (cwRank > mwRank || !samePolarity) {
+        // Mechanistic card is strictly higher severity or adds efficacyLoss
+        // distinction -> suppress generic lower-rank class CYP duplicate.
+        if (samePolarity) {
+          suppressedClassIndices.add(idx);
+        }
+      }
+    }
+    if (!coveredByCurated) {
+      keptCyp.add(cw);
+    }
+  }
+
+  final merged = <ActiveDdiWarning>[
+    for (var i = 0; i < classWarnings.length; i++)
+      if (!suppressedClassIndices.contains(i)) classWarnings[i],
+    ...keptCyp,
+  ]..sort((a, b) {
+    final cmp = _kSeverityRank[b.severity]!.compareTo(
+      _kSeverityRank[a.severity]!,
+    );
+    if (cmp != 0) return cmp;
+    return b.participants.length.compareTo(a.participants.length);
+  });
+  return merged;
+}
+
 List<ActiveDdiWarning> evaluateActiveInteractions(
   List<DoseRecord> doses,
   DrugRecord? Function(String drugId) getDrug, {
@@ -1319,14 +1406,21 @@ List<ActiveDdiWarning> evaluateActiveInteractions(
       pkResults: pkResults,
       weightKg: effectiveWeightKg,
     );
-    if (refNowH > endH) continue;
 
+    // MBI inhibitors (+168 h) and nuclear-receptor inducers (+336 h) remain
+    // enzymatically active well after plasma clearance, so track their CYP
+    // persistence window even when refNowH > plasma endH.
     if (drug.cypRoles.isNotEmpty) {
-      final prevCyp = cypEndHByDrug[drug.drugId];
-      if (prevCyp == null || endH > prevCyp.activeUntilH) {
-        cypEndHByDrug[drug.drugId] = (drug: drug, activeUntilH: endH);
+      final cypEndH = endH + _cypPersistenceTailH(drug);
+      if (refNowH <= cypEndH) {
+        final prevCyp = cypEndHByDrug[drug.drugId];
+        if (prevCyp == null || cypEndH > prevCyp.activeUntilH) {
+          cypEndHByDrug[drug.drugId] = (drug: drug, activeUntilH: cypEndH);
+        }
       }
     }
+
+    if (refNowH > endH) continue;
     if (ddiClasses.isEmpty) continue;
 
     // Key by the resolved record's id so doses recorded under an alias
@@ -1389,16 +1483,7 @@ List<ActiveDdiWarning> evaluateActiveInteractions(
   final cypWarnings = buildActiveMechanisticCypWarnings(
     activeDrugs: cypEndHByDrug.values.toList(),
   );
-  if (cypWarnings.isEmpty) return aggregated;
-  final merged = [...aggregated, ...cypWarnings]
-    ..sort((a, b) {
-      final cmp = _kSeverityRank[b.severity]!.compareTo(
-        _kSeverityRank[a.severity]!,
-      );
-      if (cmp != 0) return cmp;
-      return b.participants.length.compareTo(a.participants.length);
-    });
-  return merged;
+  return _mergeAndDeduplicateCypWarnings(aggregated, cypWarnings);
 }
 
 List<ActiveDdiWarning> evaluateCandidateInteractions({
@@ -1433,6 +1518,7 @@ List<ActiveDdiWarning> evaluateCandidateInteractions({
     probeDose,
     allDoses: existingDoses,
   );
+  final candidateCypEndH = candidateEndH + _cypPersistenceTailH(candidateDrug);
 
   // Include any already-active prior doses of the same candidate drug so
   // repeated redosing accumulates into the candidate's active dose load.
@@ -1476,14 +1562,21 @@ List<ActiveDdiWarning> evaluateCandidateInteractions({
     final otherClasses = classifyDrugDdiClasses(other);
     if (otherClasses.isEmpty && other.cypRoles.isEmpty) continue;
     final otherEndH = resolveDoseActiveEndH(other, d, allDoses: existingDoses);
+    final otherCypEndH = otherEndH + _cypPersistenceTailH(other);
+
+    if (candidateDrug.cypRoles.isNotEmpty &&
+        other.cypRoles.isNotEmpty &&
+        candidateTimeH <= otherCypEndH &&
+        d.timestamp <= candidateCypEndH) {
+      final cypOverlap = math.min(candidateCypEndH, otherCypEndH);
+      final prevCyp = cypOthers[other.drugId];
+      if (prevCyp == null || cypOverlap > prevCyp.activeUntilH) {
+        cypOthers[other.drugId] = (drug: other, activeUntilH: cypOverlap);
+      }
+    }
+
     if (candidateTimeH <= otherEndH && d.timestamp <= candidateEndH) {
       final overlapEnd = math.min(candidateEndH, otherEndH);
-      if (other.cypRoles.isNotEmpty) {
-        final prevCyp = cypOthers[other.drugId];
-        if (prevCyp == null || overlapEnd > prevCyp.activeUntilH) {
-          cypOthers[other.drugId] = (drug: other, activeUntilH: overlapEnd);
-        }
-      }
       if (otherClasses.isEmpty) continue;
       otherDrugById[other.drugId] = other;
       otherClassesById[other.drugId] = otherClasses;
@@ -1537,19 +1630,13 @@ List<ActiveDdiWarning> evaluateCandidateInteractions({
   for (final otherEntry in cypOthers.values) {
     final pairCyp = buildActiveMechanisticCypWarnings(
       activeDrugs: [
-        (drug: candidateDrug, activeUntilH: candidateEndH),
+        (drug: candidateDrug, activeUntilH: candidateCypEndH),
         otherEntry,
       ],
     );
     candCypWarnings.addAll(pairCyp);
   }
-  if (candCypWarnings.isEmpty) return classWarnings;
-  final merged = [...classWarnings, ...candCypWarnings]
-    ..sort(
-      (a, b) =>
-          _kSeverityRank[b.severity]!.compareTo(_kSeverityRank[a.severity]!),
-    );
-  return merged;
+  return _mergeAndDeduplicateCypWarnings(classWarnings, candCypWarnings);
 }
 
 List<ActiveDdiWarning> evaluateBatchCandidateInteractions({
@@ -1605,6 +1692,7 @@ List<ActiveDdiWarning> evaluateBatchCandidateInteractions({
       probeDose,
       allDoses: syntheticDoses,
     );
+    final candCypEndH = candEndH + _cypPersistenceTailH(cand.drug);
     final candActive = [
       for (final d in syntheticDoses)
         if (d.drugId == cand.drug.drugId &&
@@ -1648,14 +1736,21 @@ List<ActiveDdiWarning> evaluateBatchCandidateInteractions({
         d,
         allDoses: syntheticDoses,
       );
+      final otherCypEndH = otherEndH + _cypPersistenceTailH(other);
+
+      if (cand.drug.cypRoles.isNotEmpty &&
+          other.cypRoles.isNotEmpty &&
+          cand.timeH <= otherCypEndH &&
+          d.timestamp <= candCypEndH) {
+        final cypOverlap = math.min(candCypEndH, otherCypEndH);
+        final prevCyp = cypOthers[other.drugId];
+        if (prevCyp == null || cypOverlap > prevCyp.activeUntilH) {
+          cypOthers[other.drugId] = (drug: other, activeUntilH: cypOverlap);
+        }
+      }
+
       if (cand.timeH <= otherEndH && d.timestamp <= candEndH) {
         final overlapEnd = math.min(candEndH, otherEndH);
-        if (cand.drug.cypRoles.isNotEmpty && other.cypRoles.isNotEmpty) {
-          final prevCyp = cypOthers[other.drugId];
-          if (prevCyp == null || overlapEnd > prevCyp.activeUntilH) {
-            cypOthers[other.drugId] = (drug: other, activeUntilH: overlapEnd);
-          }
-        }
         if (otherClasses.isEmpty) continue;
         otherDrugById[other.drugId] = other;
         otherClassesById[other.drugId] = otherClasses;
@@ -1674,7 +1769,7 @@ List<ActiveDdiWarning> evaluateBatchCandidateInteractions({
         batchCypWarnings.addAll(
           buildActiveMechanisticCypWarnings(
             activeDrugs: [
-              (drug: cand.drug, activeUntilH: candEndH),
+              (drug: cand.drug, activeUntilH: candCypEndH),
               otherEntry,
             ],
           ),
@@ -1718,11 +1813,5 @@ List<ActiveDdiWarning> evaluateBatchCandidateInteractions({
   }
 
   final classWarnings = _aggregateEvaluatedPairs(pairHits);
-  if (batchCypWarnings.isEmpty) return classWarnings;
-  final merged = [...classWarnings, ...batchCypWarnings]
-    ..sort(
-      (a, b) =>
-          _kSeverityRank[b.severity]!.compareTo(_kSeverityRank[a.severity]!),
-    );
-  return merged;
+  return _mergeAndDeduplicateCypWarnings(classWarnings, batchCypWarnings);
 }

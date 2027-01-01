@@ -193,6 +193,36 @@ class SubstanceToleranceState {
   /// Interpolates continuous tolerance `1 - R(t)` in [0, 1] at [timeH].
   double interpolateTolerance(double timeH) =>
       (1.0 - interpolateReceptorR(timeH)).clamp(0.0, 1.0);
+
+  /// Single-source causal `EC50` right-shift multiplier `S(t) >= 1.0` at
+  /// [timeH]: uses the 3-timescale layered trajectory when a recognized
+  /// receptor class is present, otherwise falls back to the legacy 1-ODE
+  /// receptor curve `1 / R(t)`. Never blends both tracks with `max(...)`.
+  double interpolateShiftFactor(double timeH) {
+    final l = layered;
+    if (l != null &&
+        l.receptorClass != ToleranceReceptorClass.unknown &&
+        l.timeH.isNotEmpty) {
+      return l.interpolateShiftFactor(timeH);
+    }
+    return 1.0 / math.max(0.01, interpolateReceptorR(timeH));
+  }
+
+  /// Single-source causal safety-endpoint `EC50` right-shift multiplier
+  /// `S_safe(t) >= 1.0` at [timeH] (e.g. opioid respiratory or stimulant
+  /// pressor tolerance), falling back to 35% blunting of desired-effect shift
+  /// when no split safety endpoint exists.
+  double interpolateSafetyShiftFactor(double timeH) {
+    final l = layered;
+    if (l != null &&
+        l.receptorClass != ToleranceReceptorClass.unknown &&
+        l.safetyShiftSeries != null &&
+        l.safetyShiftSeries!.isNotEmpty) {
+      return l.interpolateSafetyShiftFactor(timeH) ?? 1.0;
+    }
+    final shift = interpolateShiftFactor(timeH);
+    return 1.0 + 0.35 * (shift - 1.0);
+  }
 }
 
 const Map<String, ToleranceProfile> _kCuratedProfiles = {
@@ -1340,13 +1370,27 @@ List<SubstanceToleranceState> computeToleranceStates({
     }
   }
 
+  bool isAlcoholOrGhb(DrugRecord dr) {
+    final ddi = (dr.ddiClass ?? '').toLowerCase();
+    return dr.modelType == ModelType.widmarkBac ||
+        ddi == 'alcohol' ||
+        ddi == 'alcohol_ghb' ||
+        ddi == 'gaba_b_agonist';
+  }
+
+  List<double> scaleDrive(List<double> src, double w) {
+    if ((w - 1.0).abs() < 1e-9) return src;
+    return [for (final v in src) v * w];
+  }
+
   final sharedLayeredByClass =
       <ToleranceReceptorClass, LayeredToleranceSnapshot>{};
   for (final cEntry in byReceptorClass.entries) {
     final cls = cEntry.key;
     final memberIds = cEntry.value;
     // Only share class-wide parameters when no member has custom layer ceiling
-    // overrides; per-drug overrides compute their own custom layered snapshot.
+    // overrides and (for GABA) when all members belong to the same subgroup
+    // (alcohol/GHB vs benzodiazepines/Z-drugs use 0.50 partial cross-tolerance).
     final anyCustomKinetics = memberIds.any((id) {
       final tm = buckets[id]!.drug.toleranceModel;
       return tm != null &&
@@ -1356,6 +1400,11 @@ List<SubstanceToleranceState> computeToleranceStates({
               tm.synthesisMax != null);
     });
     if (anyCustomKinetics) continue;
+    if (cls == ToleranceReceptorClass.gaba) {
+      final hasAlc = memberIds.any((id) => isAlcoholOrGhb(buckets[id]!.drug));
+      final hasBzd = memberIds.any((id) => !isAlcoholOrGhb(buckets[id]!.drug));
+      if (hasAlc && hasBzd) continue;
+    }
 
     final contributors = [
       for (final id in memberIds)
@@ -1517,6 +1566,7 @@ List<SubstanceToleranceState> computeToleranceStates({
     final effKRec = pool.effKRec;
 
     final cls = classByDrug[drug.drugId]!;
+    final drugIsAlc = isAlcoholOrGhb(drug);
     final layeredSnapshot =
         sharedLayeredByClass[cls] ??
         integrateLayeredTolerancePool(
@@ -1525,16 +1575,24 @@ List<SubstanceToleranceState> computeToleranceStates({
           params: resolveEffectiveLayeredParams(cls, drug.toleranceModel),
           contributors: [
             for (final id in (byReceptorClass[cls] ?? [drug.drugId]))
-              (
-                driveU: ownDrive[id]!,
-                intrinsicEfficacy:
-                    buckets[id]!.drug.toleranceModel?.intrinsicEfficacy ?? 1.0,
-                suppressesSynthesis: resolvesSerotoninSynthesisSuppression(
-                  buckets[id]!.drug,
-                  cls,
-                ),
-                escalationAtGrid: escalationByDrug[id]!,
-              ),
+              () {
+                final peerDrug = buckets[id]!.drug;
+                final crossW =
+                    (cls == ToleranceReceptorClass.gaba &&
+                        isAlcoholOrGhb(peerDrug) != drugIsAlc)
+                    ? 0.50
+                    : 1.0;
+                return (
+                  driveU: scaleDrive(ownDrive[id]!, crossW),
+                  intrinsicEfficacy:
+                      peerDrug.toleranceModel?.intrinsicEfficacy ?? 1.0,
+                  suppressesSynthesis: resolvesSerotoninSynthesisSuppression(
+                    peerDrug,
+                    cls,
+                  ),
+                  escalationAtGrid: escalationByDrug[id]!,
+                );
+              }(),
           ],
           modulators: modulatorsByTargetClass[cls] ?? const [],
         );
@@ -1638,13 +1696,16 @@ List<SubstanceToleranceState> computeToleranceStates({
 ///
 ///   `E_eff(t) = C_e(t)^n / (C_e(t)^n + (EC50 / R(t))^n)`
 ///
-/// Preserves `rawIntensity` (naive `R = 1.0` baseline) and `E_max = 1.0`, so
-/// normal doses are realistically blunted by tolerance while escalated/stacked
-/// doses still break through toward high sedation/risk instead of clipping.
+/// When [useLayeredTolerance] is `true`, derives `R(t) = 1 / S(t)` from
+/// [SubstanceToleranceState.interpolateShiftFactor] so subjective effect curves
+/// share the exact same single-source causal tolerance track as autonomic/sleep
+/// timelines. Defaults to `false` for backward compatibility with legacy 1-ODE
+/// callers.
 List<EffectSeries> applyToleranceToEffectSeries(
   List<EffectSeries> rawSeries,
-  List<SubstanceToleranceState> toleranceStates,
-) {
+  List<SubstanceToleranceState> toleranceStates, {
+  bool useLayeredTolerance = false,
+}) {
   if (rawSeries.isEmpty || toleranceStates.isEmpty) return rawSeries;
   final byDrugId = <String, SubstanceToleranceState>{
     for (final s in toleranceStates) s.drugId: s,
@@ -1688,7 +1749,9 @@ List<EffectSeries> applyToleranceToEffectSeries(
         }
         final rList = List<double>.generate(
           s.timeH.length,
-          (i) => tol.interpolateReceptorR(s.timeH[i]),
+          (i) => useLayeredTolerance
+              ? (1.0 / tol.interpolateShiftFactor(s.timeH[i])).clamp(0.01, 1.0)
+              : tol.interpolateReceptorR(s.timeH[i]),
         );
         final useDirectPk =
             s.isPkCoupled &&

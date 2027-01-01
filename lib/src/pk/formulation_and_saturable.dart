@@ -276,8 +276,12 @@ SaturableSimulationResult simulateSaturableRk4({
 
   final km = math.max(1e-6, spec.kmMgL);
   // Total Vmax in mg/h -> central concentration rate Vmax / Vd_L (mg/L/h).
+  // Scales by `alloFactor` when `allometric_weight` is enabled on the drug.
   final vmaxTotalMgH =
-      spec.vmaxMgHKg * math.max(1.0, effectiveWeightKg) * clMultiplierConst;
+      spec.vmaxMgHKg *
+      math.max(1.0, effectiveWeightKg) *
+      clMultiplierConst *
+      alloFactor;
   final vmaxConc = vmaxTotalMgH / vdParentL;
   final parentRenalKe = math.max(0.0, spec.parentRenalKe) * alloFactor;
 
@@ -305,7 +309,7 @@ SaturableSimulationResult simulateSaturableRk4({
   final kaValues = <double>[];
   final doseKaIdx = <int>[];
   for (final d in sorted) {
-    final safeKa = d.ka > 0 ? d.ka : 1.5;
+    final safeKa = d.ka > 0 ? d.ka : 1.0;
     var found = -1;
     for (var k = 0; k < kaValues.length; k++) {
       if ((kaValues[k] - safeKa).abs() < 1e-6) {
@@ -486,10 +490,11 @@ double estimateSaturableHorizonH({
   required double effectiveWeightKg,
   required double minKa,
   ActiveMetaboliteSpec? metaboliteSpec,
+  double alloFactor = 1.0,
 }) {
   final vmaxTotalMgH = math.max(
     1e-4,
-    spec.vmaxMgHKg * math.max(1.0, effectiveWeightKg),
+    spec.vmaxMgHKg * math.max(1.0, effectiveWeightKg) * alloFactor,
   );
   final linearSpan = totalAbsorbedMg / vmaxTotalMgH;
   final absSpan = 8.0 / math.max(0.05, minKa);

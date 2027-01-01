@@ -974,13 +974,22 @@ SimulationOutput? _simulateGroup({
           route == 'intravenous' ||
           route == 'iv' ||
           mergedParams['iv_bolus'] == 1;
+      final isParenteralDepot =
+          route == 'im' ||
+          route == 'intramuscular' ||
+          route == 'sc' ||
+          route == 'subcutaneous';
+      final defaultRouteF = isIv ? 1.0 : (isParenteralDepot ? 0.90 : 1.0);
       final f =
-          (isIv ? 1.0 : (mergedParams['bioavailability'] ?? 1.0)) * molarFactor;
+          (isIv
+              ? 1.0
+              : (mergedParams['bioavailability'] ?? defaultRouteF)) *
+          molarFactor;
       if (f <= 0) continue;
       final rawKa = mergedParams['ka'];
       final ka = isIv
           ? 60.0
-          : ((rawKa != null && rawKa.isFinite && rawKa > 0) ? rawKa : 1.5);
+          : ((rawKa != null && rawKa.isFinite && rawKa > 0) ? rawKa : 1.0);
       if (ka < minKa) minKa = ka;
 
       final mealLagH = resolveMealOnsetLagH(
@@ -1032,13 +1041,18 @@ SimulationOutput? _simulateGroup({
             .map((it) => it.drug.activeMetabolite)
             .whereType<ActiveMetaboliteSpec>()
             .firstOrNull;
+    final alloFactor = physiology.effectiveEliminationRateFactor(
+      parentBodyComp,
+      allometricWeight: parent.allometricWeight,
+    );
     final satTailH =
         estimateSaturableHorizonH(
           totalAbsorbedMg: totalAbsorbedMg,
           spec: saturableSpec,
           effectiveWeightKg: weightKg,
-          minKa: minKa.isFinite ? minKa : 1.5,
+          minKa: minKa.isFinite ? minKa : 1.0,
           metaboliteSpec: metSpec,
+          alloFactor: alloFactor,
         ) *
         cypTailStretch;
     final timeH = _buildAdaptiveTimeGrid(
@@ -1046,10 +1060,6 @@ SimulationOutput? _simulateGroup({
       endTime: maxOnset + math.min(24.0 * 60.0, satTailH),
       desiredMaxBgStep: 0.5,
       anchorEvents: anchorEvents,
-    );
-    final alloFactor = physiology.effectiveEliminationRateFactor(
-      parentBodyComp,
-      allometricWeight: parent.allometricWeight,
     );
     final satRes = simulateSaturableRk4(
       timeH: timeH,
