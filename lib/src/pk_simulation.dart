@@ -3,14 +3,18 @@ import 'dart:typed_data';
 
 import 'calibration.dart';
 import 'pd/effect_curve.dart';
+import 'pd/mechanistic_cyp_and_depression.dart';
 import 'physiology.dart';
 import 'pk/depot.dart';
+import 'pk/formulation_and_saturable.dart';
 import 'pk/math.dart';
 import 'pk/one_comp.dart';
 import 'pk/special.dart';
 import 'pk/two_comp.dart';
 import 'types.dart';
 import 'units.dart';
+
+export 'pk/formulation_and_saturable.dart';
 
 /// Resolves the canonical simulation group key for [drug].
 String resolveDrugGroupId(DrugRecord drug) =>
@@ -23,6 +27,11 @@ String resolveDrugGroupId(DrugRecord drug) =>
 /// concentration curves grouped by active moiety. Pass [onlyGroupIds] to
 /// recompute solely a dirty subset of substance groups without repeating work
 /// for untouched curves.
+///
+/// When [enableDynamicCypModulation] is `true` (default) and multiple active
+/// drugs carry overlapping `cyp_roles` (§30.17), automatically computes
+/// time-resolved enzyme inhibition/induction `clMult(t)` and `prodrugActMult(t)`
+/// and re-integrates modulated substrate curves.
 List<SimulationOutput> simulatePk({
   required List<DoseRecord> doses,
   required Map<String, DrugRecord> drugsById,
@@ -30,6 +39,7 @@ List<SimulationOutput> simulatePk({
   UserPhysiology? physiology,
   bool excludeEffectDrugs = false,
   Set<String>? onlyGroupIds,
+  bool enableDynamicCypModulation = true,
 }) {
   final effectiveWeight = weightKg ?? physiology?.safeWeightKg ?? 0.0;
   if (doses.isEmpty || !effectiveWeight.isFinite || effectiveWeight <= 0) {
@@ -44,6 +54,7 @@ List<SimulationOutput> simulatePk({
       : UserPhysiology.fromWeight(effectiveWeight);
 
   final grouped = <String, List<({DoseRecord dose, DrugRecord drug})>>{};
+  var anyCypRoles = false;
   for (final dose in doses) {
     // Alias entries (brand/salt/prodrug duplicates) simulate on their canonical
     // record so historical doses merge, while preserving the dosed salt/prodrug
@@ -55,6 +66,7 @@ List<SimulationOutput> simulatePk({
     if (excludeEffectDrugs && isEffectJournalDrug(drug)) continue;
     final gid = resolveDrugGroupId(drug);
     if (onlyGroupIds != null && !onlyGroupIds.contains(gid)) continue;
+    if (drug.cypRoles.isNotEmpty) anyCypRoles = true;
     var effectiveDose = dose;
     if (origDrug != null &&
         origDrug.drugId != drug.drugId &&
@@ -91,7 +103,38 @@ List<SimulationOutput> simulatePk({
     );
     if (out != null) results.add(out);
   }
-  return results;
+
+  if (!enableDynamicCypModulation || !anyCypRoles || results.length < 2) {
+    return results;
+  }
+
+  final cypMod = computeDynamicCypModulation(
+    baselineSims: results,
+    drugsById: drugsById,
+    weightKg: effectiveWeight,
+  );
+  if (cypMod == null || !cypMod.hasAnyModulation) {
+    return results;
+  }
+
+  final modulatedResults = <SimulationOutput>[];
+  for (var i = 0; i < results.length; i++) {
+    final base = results[i];
+    if (!cypMod.clMultByGroupId.containsKey(base.groupId) &&
+        !cypMod.prodrugActMultByGroupId.containsKey(base.groupId)) {
+      modulatedResults.add(base);
+      continue;
+    }
+    final modOut = _simulateGroup(
+      groupId: base.groupId,
+      items: grouped[base.groupId]!,
+      drugsById: drugsById,
+      physiology: effectivePhys,
+      cypModulation: cypMod,
+    );
+    modulatedResults.add(modOut ?? base);
+  }
+  return modulatedResults;
 }
 
 /// Pure stateless calibration band builder matching [labResults] to [sim].
@@ -204,10 +247,9 @@ Map<String, double> _scaleClearanceParamMap(
 /// Returns [drug] with every systemic clearance parameter scaled by
 /// [clMultiplier] (the MAP clearance step): half-life, `k_clear`/`k10`/
 /// `beta`/`alpha`, distribution rates, depot/oral elimination, CL
-/// totals, Widmark `Vmax`, and the active metabolite's half-life.
-/// Apparent half-lives, `Km`, absorption/release rates, tiers and
-/// their markers, `vd_basis`, and estimated-parameter flags are
-/// preserved unchanged.
+/// totals, Widmark `Vmax`, saturable `Vmax`, and the active metabolite's
+/// half-life. Apparent half-lives, `Km`, absorption/release rates, tiers and
+/// their markers, `vd_basis`, and estimated-parameter flags are preserved.
 DrugRecord scaleDrugClearance(DrugRecord drug, double clMultiplier) {
   final scaledRouteParams = drug.routeParams == null
       ? null
@@ -227,6 +269,7 @@ DrugRecord scaleDrugClearance(DrugRecord drug, double clMultiplier) {
     tags: drug.tags,
     category: drug.category,
     ddiClass: drug.ddiClass,
+    ddiClassConfirmedNone: drug.ddiClassConfirmedNone,
     secondaryDdiClasses: drug.secondaryDdiClasses,
     aliasOf: drug.aliasOf,
     pdMode: drug.pdMode,
@@ -271,6 +314,15 @@ DrugRecord scaleDrugClearance(DrugRecord drug, double clMultiplier) {
     ddiWashoutH: drug.ddiWashoutH,
     vdScalingMode: drug.vdScalingMode,
     logP: drug.logP,
+    releaseProfile: drug.releaseProfile,
+    mealLagScale: drug.mealLagScale,
+    saturableKinetics: drug.saturableKinetics?.copyWith(
+      vmaxMgHKg: drug.saturableKinetics!.vmaxMgHKg * clMultiplier,
+      parentRenalKe: drug.saturableKinetics!.parentRenalKe * clMultiplier,
+    ),
+    cypRoles: drug.cypRoles,
+    toleranceModel: drug.toleranceModel,
+    sleepPharmacology: drug.sleepPharmacology,
     source: drug.source,
   );
 }
@@ -772,6 +824,7 @@ SimulationOutput? _simulateGroup({
   required List<({DoseRecord dose, DrugRecord drug})> items,
   required Map<String, DrugRecord> drugsById,
   required UserPhysiology physiology,
+  DynamicCypModulationProfile? cypModulation,
 }) {
   if (items.isEmpty) return null;
   final weightKg = physiology.safeWeightKg;
@@ -876,6 +929,198 @@ SimulationOutput? _simulateGroup({
   final vdMl = vdPerKg * effectiveVdWeightKg * 1000.0;
   if (vdMl <= 0) return null;
 
+  double minCypClMult = 1.0;
+  if (cypModulation != null) {
+    final clArr = cypModulation.clMultByGroupId[groupId];
+    if (clArr != null) {
+      for (final m in clArr) {
+        if (m.isFinite && m > 0 && m < minCypClMult) {
+          minCypClMult = m;
+        }
+      }
+    }
+  }
+  final cypTailStretch = (1.0 / math.max(0.08, minCypClMult)).clamp(1.0, 4.0);
+
+  // General capacity-limited Michaelis-Menten RK4 simulation (§30.16):
+  // supports both saturable systemic elimination (phenytoin, GHB) and
+  // saturable prodrug bioactivation (codeine -> morphine, LDX -> d-AMPH).
+  final saturableSpec =
+      parent.saturableKinetics ??
+      activeItems
+          .map((it) => it.drug.saturableKinetics)
+          .whereType<SaturableKineticsSpec>()
+          .firstOrNull;
+  if (saturableSpec != null) {
+    final satDoses =
+        <({double effectiveOnsetH, double absorbedParentMg, double ka})>[];
+    final anchorEvents =
+        <({double timeH, List<double> offsets, double coarsePeakOffset})>[];
+    var minOnset = double.infinity;
+    var maxOnset = double.negativeInfinity;
+    var totalAbsorbedMg = 0.0;
+    var minKa = double.infinity;
+
+    for (final item in activeItems) {
+      final route = (item.dose.route.isEmpty ? 'oral' : item.dose.route)
+          .toLowerCase();
+      if (route == 'patchremove' || item.dose.doseAmount <= 0) continue;
+      final routeOverride = item.drug.routeParams?[route];
+      final mergedParams = routeOverride != null
+          ? {...item.drug.parameters, ...routeOverride}
+          : item.drug.parameters;
+      final molarFactor = _computeMolarFactor(item.drug, drugsById);
+      final isIv =
+          route == 'intravenous' ||
+          route == 'iv' ||
+          mergedParams['iv_bolus'] == 1;
+      final f =
+          (isIv ? 1.0 : (mergedParams['bioavailability'] ?? 1.0)) * molarFactor;
+      if (f <= 0) continue;
+      final rawKa = mergedParams['ka'];
+      final ka = isIv
+          ? 60.0
+          : ((rawKa != null && rawKa.isFinite && rawKa > 0) ? rawKa : 1.5);
+      if (ka < minKa) minKa = ka;
+
+      final mealLagH = resolveMealOnsetLagH(
+        route: route,
+        drug: item.drug,
+        extras: item.dose.extras,
+      );
+      final consumptionH = math.max(
+        0.0,
+        item.dose.extras?.consumptionDurationH ?? 0.0,
+      );
+      final baseOnset = item.dose.timestamp + mealLagH;
+      final absorbedMg = item.dose.doseAmount * f;
+      totalAbsorbedMg += absorbedMg;
+
+      if (consumptionH > 1e-4) {
+        const subSlices = 6;
+        for (var s = 0; s < subSlices; s++) {
+          final onset = baseOnset + ((s + 0.5) / subSlices) * consumptionH;
+          satDoses.add((
+            effectiveOnsetH: onset,
+            absorbedParentMg: absorbedMg / subSlices,
+            ka: ka,
+          ));
+          if (onset < minOnset) minOnset = onset;
+          if (onset > maxOnset) maxOnset = onset;
+        }
+      } else {
+        satDoses.add((
+          effectiveOnsetH: baseOnset,
+          absorbedParentMg: absorbedMg,
+          ka: ka,
+        ));
+        if (baseOnset < minOnset) minOnset = baseOnset;
+        if (baseOnset > maxOnset) maxOnset = baseOnset;
+      }
+
+      anchorEvents.add((
+        timeH: baseOnset,
+        offsets: isIv ? _kFastRouteAnchorOffsets : _kStandardRouteAnchorOffsets,
+        coarsePeakOffset: isIv ? 0.1 : 1.25,
+      ));
+    }
+
+    if (satDoses.isEmpty || !minOnset.isFinite) return null;
+    final metSpec =
+        parent.activeMetabolite ??
+        activeItems
+            .map((it) => it.drug.activeMetabolite)
+            .whereType<ActiveMetaboliteSpec>()
+            .firstOrNull;
+    final satTailH =
+        estimateSaturableHorizonH(
+          totalAbsorbedMg: totalAbsorbedMg,
+          spec: saturableSpec,
+          effectiveWeightKg: weightKg,
+          minKa: minKa.isFinite ? minKa : 1.5,
+          metaboliteSpec: metSpec,
+        ) *
+        cypTailStretch;
+    final timeH = _buildAdaptiveTimeGrid(
+      startTime: minOnset - 24.0,
+      endTime: maxOnset + math.min(24.0 * 60.0, satTailH),
+      desiredMaxBgStep: 0.5,
+      anchorEvents: anchorEvents,
+    );
+    final alloFactor = physiology.effectiveEliminationRateFactor(
+      parentBodyComp,
+      allometricWeight: parent.allometricWeight,
+    );
+    final satRes = simulateSaturableRk4(
+      timeH: timeH,
+      doses: satDoses,
+      spec: saturableSpec,
+      vdParentL: vdMl / 1000.0,
+      effectiveWeightKg: weightKg,
+      alloFactor: alloFactor,
+      metaboliteSpec: metSpec,
+      parentMolecularWeight: molecularWeight,
+      dynamicClMultAt: cypModulation != null
+          ? (t) => cypModulation.clMultAt(groupId, t)
+          : null,
+      dynamicActMultAt: cypModulation != null
+          ? (t) => cypModulation.prodrugActMultAt(groupId, t)
+          : null,
+    );
+
+    // 1 mg/L = 1e-3 mg/mL.
+    final parentUnitPerMgL =
+        mgPerMlToUnitFactor(displayUnit, molecularWeight) * 1e-3;
+    final steps = timeH.length;
+
+    if (metSpec != null && satRes.metaboliteMgL != null) {
+      final metMw =
+          (metSpec.molecularWeight != null && metSpec.molecularWeight! > 0)
+          ? metSpec.molecularWeight!
+          : molecularWeight;
+      final metUnitPerMgL = mgPerMlToUnitFactor(displayUnit, metMw) * 1e-3;
+      final includeInPk = metSpec.includeInPkSum;
+      final potency = metSpec.potencyRatio;
+
+      final concentrations = List<double>.filled(steps, 0.0);
+      final metaboliteConcentrations = List<double>.filled(steps, 0.0);
+      final effectConcentrations = List<double>.filled(steps, 0.0);
+      for (var i = 0; i < steps; i++) {
+        final pConc = satRes.parentMgL[i] * parentUnitPerMgL;
+        final mConc = satRes.metaboliteMgL![i] * metUnitPerMgL;
+        metaboliteConcentrations[i] = mConc;
+        concentrations[i] = includeInPk ? (pConc + mConc) : pConc;
+        effectConcentrations[i] = pConc + mConc * potency;
+      }
+      return SimulationOutput(
+        timeH: timeH,
+        concentrations: concentrations,
+        drugName: drugName,
+        zhName: zhName,
+        groupId: groupId,
+        displayUnit: displayUnit,
+        molecularWeight: molecularWeight,
+        metaboliteConcentrations: metaboliteConcentrations,
+        effectConcentrations: effectConcentrations,
+        activeMetaboliteName: metSpec.name,
+      );
+    }
+
+    final concentrations = List<double>.generate(
+      steps,
+      (i) => satRes.parentMgL[i] * parentUnitPerMgL,
+    );
+    return SimulationOutput(
+      timeH: timeH,
+      concentrations: concentrations,
+      drugName: drugName,
+      zhName: zhName,
+      groupId: groupId,
+      displayUnit: displayUnit,
+      molecularWeight: molecularWeight,
+    );
+  }
+
   final patchWearMap = pairPatchRemovals(
     activeItems.map((x) => x.dose).toList(),
     (d) {
@@ -893,7 +1138,7 @@ SimulationOutput? _simulateGroup({
     final route = (dose.route.isEmpty ? 'oral' : dose.route).toLowerCase();
     final ex = dose.extras;
     final exKey = ex != null
-        ? '${ex.sublingualTier?.id ?? ''}|${ex.sublingualHoldMin ?? ''}|${ex.sublingualTheta ?? ''}|${ex.gelSite?.id ?? ''}|${ex.releaseRateUgDay ?? ''}|$wearH'
+        ? '${ex.sublingualTier?.id ?? ''}|${ex.sublingualHoldMin ?? ''}|${ex.sublingualTheta ?? ''}|${ex.gelSite?.id ?? ''}|${ex.releaseRateUgDay ?? ''}|${ex.mealState?.id ?? ''}|${ex.consumptionDurationH ?? ''}|$wearH'
         : '|$wearH';
     final cacheKey = '${drug.drugId}::$route::$exKey';
     final cached = kernelCache[cacheKey];
@@ -927,9 +1172,15 @@ SimulationOutput? _simulateGroup({
     return built;
   }
 
-  _DoseKernel? getMetaboliteKernel(DrugRecord drug, String route) {
+  _DoseKernel? getMetaboliteKernel(
+    DrugRecord drug,
+    String route,
+    DoseExtras? extras,
+  ) {
     if (drug.activeMetabolite == null) return null;
-    final cacheKey = '${drug.drugId}::$route';
+    final mealKey =
+        '${extras?.mealState?.id ?? ''}|${extras?.consumptionDurationH ?? ''}';
+    final cacheKey = '${drug.drugId}::$route::$mealKey';
     if (metKernelCache.containsKey(cacheKey)) return metKernelCache[cacheKey];
     final molarFactor = molarCache.putIfAbsent(
       drug.drugId,
@@ -942,6 +1193,7 @@ SimulationOutput? _simulateGroup({
     final built = _buildActiveMetaboliteKernel(
       drug: drug,
       route: route,
+      extras: extras,
       molarFactor: molarFactor,
       alloFactor: alloFactor,
       parentVdPerKg: vdPerKg,
@@ -966,6 +1218,7 @@ SimulationOutput? _simulateGroup({
           double doseAmt,
           double wearH,
           String route,
+          DoseExtras? extras,
           DrugRecord drug,
           _DoseKernel kernel,
           _DoseKernel? metKernel,
@@ -1015,6 +1268,14 @@ SimulationOutput? _simulateGroup({
         parentHlStretch;
     if (estHalfLife.isFinite && estHalfLife > maxHalfLifeH) {
       maxHalfLifeH = estHalfLife;
+    }
+    if (item.drug.releaseProfile != null &&
+        (route == 'oral' || route == 'po')) {
+      for (final phase in item.drug.releaseProfile!.phases) {
+        if (phase.halfLifeH != null && phase.halfLifeH! > maxHalfLifeH) {
+          maxHalfLifeH = phase.halfLifeH!;
+        }
+      }
     }
     final metHl = (item.drug.activeMetabolite?.halfLife ?? 0.0) * hlStretch;
     if (metHl.isFinite && metHl > maxHalfLifeH) {
@@ -1069,7 +1330,11 @@ SimulationOutput? _simulateGroup({
         : item.dose;
 
     final kernel = getKernel(item.drug, normalizedDose, wearH);
-    final metKernel = getMetaboliteKernel(item.drug, route);
+    final metKernel = getMetaboliteKernel(
+      item.drug,
+      route,
+      normalizedDose.extras,
+    );
     if (kernel.maxTau <= 0 && (metKernel == null || metKernel.maxTau <= 0)) {
       continue;
     }
@@ -1079,6 +1344,7 @@ SimulationOutput? _simulateGroup({
       doseAmt: doseAmt,
       wearH: wearH,
       route: route,
+      extras: normalizedDose.extras,
       drug: item.drug,
       kernel: kernel,
       metKernel: metKernel,
@@ -1092,7 +1358,7 @@ SimulationOutput? _simulateGroup({
   // Ensure the simulation window extends far enough (~16 half-lives, capped at
   // 180 days for ultra-long depots/amiodarone) and never truncates patch wear.
   final halfLifePad = maxHalfLifeH > 0
-      ? math.min(24.0 * 180.0, maxHalfLifeH * 16.0)
+      ? math.min(24.0 * 180.0, maxHalfLifeH * 16.0 * cypTailStretch)
       : 0.0;
   final padAfter = math.max(basePadAfter, halfLifePad);
 
@@ -1114,6 +1380,12 @@ SimulationOutput? _simulateGroup({
   final anchorEvents =
       <({double timeH, List<double> offsets, double coarsePeakOffset})>[];
   for (final d in preparedDoses) {
+    final mealLag = resolveMealOnsetLagH(
+      route: d.route,
+      drug: d.drug,
+      extras: d.extras,
+    );
+    final onsetT = d.timestamp + mealLag;
     if (d.wearH > 0) {
       anchorEvents.add((
         timeH: d.timestamp,
@@ -1134,16 +1406,36 @@ SimulationOutput? _simulateGroup({
       ));
     } else if (_isFastPeakRoute(d.route, d.drug)) {
       anchorEvents.add((
-        timeH: d.timestamp,
+        timeH: onsetT,
         offsets: _kFastRouteAnchorOffsets,
         coarsePeakOffset: 0.25,
       ));
     } else {
       anchorEvents.add((
-        timeH: d.timestamp,
+        timeH: onsetT,
         offsets: _kStandardRouteAnchorOffsets,
         coarsePeakOffset: 1.5,
       ));
+      final rp = d.drug.releaseProfile;
+      if (rp != null && (d.route == 'oral' || d.route == 'po')) {
+        for (final phase in rp.phases) {
+          if (phase.lagH > 0) {
+            anchorEvents.add((
+              timeH: onsetT + phase.lagH,
+              offsets: _kStandardRouteAnchorOffsets,
+              coarsePeakOffset: phase.tmaxH ?? 1.5,
+            ));
+          }
+          if (phase.kind == ReleasePhaseKind.zeroOrder &&
+              phase.durationH != null) {
+            anchorEvents.add((
+              timeH: onsetT + phase.lagH + phase.durationH!,
+              offsets: _kPatchRemoveAnchorOffsets,
+              coarsePeakOffset: 0.5,
+            ));
+          }
+        }
+      }
     }
   }
 
@@ -1158,24 +1450,25 @@ SimulationOutput? _simulateGroup({
 
   final unitFactor = mgPerMlToUnitFactor(displayUnit, molecularWeight);
   final scale = unitFactor / vdMl;
-  final totalMg = Float64List(steps);
+  final parentPhysMg = Float64List(steps);
   Float64List? metPhysMg;
-  Float64List? effTotalMg;
+  var includeMetInPkSum = false;
+  var metPotency = 1.0;
+  ActiveMetaboliteSpec? groupMetSpec;
   String? activeMetName;
 
   for (final d in preparedDoses) {
     final t0 = d.timestamp;
     if (d.kernel.maxTau > 0) {
+      final maxSpan = d.kernel.maxTau * cypTailStretch;
       final iStart = _lowerBound(timeH, t0);
-      final iEndExclusive = _upperBound(timeH, t0 + d.kernel.maxTau);
+      final iEndExclusive = _upperBound(timeH, t0 + maxSpan);
       final iEnd = math.min(steps - 1, iEndExclusive - 1);
 
       for (var i = iStart; i <= iEnd; i++) {
         final tau = timeH[i] - t0;
         if (tau >= 0) {
-          final pVal = d.kernel.evalAmount(tau, d.doseAmt);
-          totalMg[i] += pVal;
-          if (effTotalMg != null) effTotalMg[i] += pVal;
+          parentPhysMg[i] += d.kernel.evalAmount(tau, d.doseAmt);
         }
       }
     }
@@ -1187,44 +1480,81 @@ SimulationOutput? _simulateGroup({
         metKernel.maxTau > 0 &&
         d.doseAmt > 0) {
       metPhysMg ??= Float64List(steps);
-      if (effTotalMg == null) {
-        effTotalMg = Float64List(steps);
-        for (var i = 0; i < steps; i++) {
-          effTotalMg[i] = totalMg[i];
-        }
-      }
+      groupMetSpec ??= metSpec;
       activeMetName ??= metSpec.name;
-      final includeInPk = metSpec.includeInPkSum;
-      final potency = metSpec.potencyRatio;
+      includeMetInPkSum = metSpec.includeInPkSum;
+      metPotency = metSpec.potencyRatio;
+      final maxSpan = metKernel.maxTau * cypTailStretch;
       final iStart = _lowerBound(timeH, t0);
-      final iEndExclusive = _upperBound(timeH, t0 + metKernel.maxTau);
+      final iEndExclusive = _upperBound(timeH, t0 + maxSpan);
       final iEnd = math.min(steps - 1, iEndExclusive - 1);
       for (var i = iStart; i <= iEnd; i++) {
         final tau = timeH[i] - t0;
         if (tau >= 0) {
-          final mPhysVal = metKernel.evalAmount(tau, d.doseAmt);
-          metPhysMg[i] += mPhysVal;
-          if (includeInPk) {
-            totalMg[i] += mPhysVal;
-          }
-          // If earlier parent doses were already copied into effTotalMg before
-          // includeInPk added mPhysVal to totalMg, add potency * mPhysVal here.
-          effTotalMg[i] += mPhysVal * potency;
+          metPhysMg[i] += metKernel.evalAmount(tau, d.doseAmt);
         }
       }
     }
   }
 
+  // Apply time-resolved dynamic CYP clearance / prodrug-activation modulation
+  // (`spec/30` §30.17) while preserving exact total absorbed mass and complete
+  // physical-vs-effect decoupling.
+  if (cypModulation != null &&
+      (cypModulation.clMultByGroupId.containsKey(groupId) ||
+          cypModulation.prodrugActMultByGroupId.containsKey(groupId))) {
+    final parentAllo = physiology.effectiveEliminationRateFactor(
+      parentBodyComp,
+      allometricWeight: parent.allometricWeight,
+    );
+    final baseKe = _systemicKe(
+      parent.parameters,
+      alloFactor: parentAllo,
+      halfLifeApparent: parent.halfLifeApparent,
+    );
+    final fmConv = (groupMetSpec?.formationFrac ?? 0.0).clamp(0.0, 1.0);
+    _modulateCompartmentTimeline(
+      timeH: timeH,
+      unmodulatedMg: parentPhysMg,
+      baseKe: baseKe,
+      influxMultAt: (_) => 1.0,
+      keMultAt: (t) {
+        final clM = cypModulation.clMultAt(groupId, t);
+        final actM = cypModulation.prodrugActMultAt(groupId, t);
+        final convBlock = (1.0 - fmConv) + fmConv * actM;
+        return math.max(0.08, clM * convBlock);
+      },
+    );
+
+    if (metPhysMg != null && groupMetSpec != null) {
+      final baseMetKe =
+          (math.ln2 / math.max(1e-4, groupMetSpec.halfLife)) * parentAllo;
+      _modulateCompartmentTimeline(
+        timeH: timeH,
+        unmodulatedMg: metPhysMg,
+        baseKe: baseMetKe,
+        influxMultAt: (t) => cypModulation.prodrugActMultAt(groupId, t),
+        keMultAt: (_) => 1.0,
+      );
+    }
+  }
+
   final concentrations = List<double>.generate(
     steps,
-    (i) => totalMg[i] * scale,
+    (i) =>
+        (parentPhysMg[i] +
+            (metPhysMg != null && includeMetInPkSum ? metPhysMg[i] : 0.0)) *
+        scale,
   );
   final metaboliteConcentrations = metPhysMg == null
       ? null
       : List<double>.generate(steps, (i) => metPhysMg![i] * scale);
-  final effectConcentrations = effTotalMg == null
+  final effectConcentrations = metPhysMg == null
       ? null
-      : List<double>.generate(steps, (i) => effTotalMg![i] * scale);
+      : List<double>.generate(
+          steps,
+          (i) => (parentPhysMg[i] + metPhysMg![i] * metPotency) * scale,
+        );
 
   return SimulationOutput(
     timeH: timeH,
@@ -1246,6 +1576,78 @@ SimulationOutput? _simulateGroup({
     halfLifeApparent: preparedDoses.any(
       (d) => d.drug.isHalfLifeApparentForRoute(d.route),
     ),
+  );
+}
+
+/// Re-integrates a linear compartment mass trajectory [unmodulatedMg] in-place
+/// under time-varying influx multiplier [influxMultAt] and elimination rate
+/// multiplier [keMultAt].
+///
+/// Reproduces [unmodulatedMg] to machine precision when both multipliers are
+/// `1.0`, conserves total absorbed systemic mass `int I_0(t) dt` across any
+/// clearance inhibition/induction trajectory, and remains strictly `>= 0`.
+void _modulateCompartmentTimeline({
+  required List<double> timeH,
+  required Float64List unmodulatedMg,
+  required double baseKe,
+  required double Function(double tMid) influxMultAt,
+  required double Function(double tMid) keMultAt,
+}) {
+  final n = timeH.length;
+  if (n < 2 || !baseKe.isFinite || baseKe <= 0) return;
+
+  var prevBase = unmodulatedMg[0];
+  var curMod = math.max(0.0, prevBase);
+  unmodulatedMg[0] = curMod;
+
+  for (var i = 1; i < n; i++) {
+    final nextBase = unmodulatedMg[i];
+    final dt = timeH[i] - timeH[i - 1];
+    if (dt <= 1e-12) {
+      prevBase = nextBase;
+      unmodulatedMg[i] = curMod;
+      continue;
+    }
+
+    final decay0 = math.exp(-baseKe * dt);
+    final oneMinus0 = 1.0 - decay0;
+    // Exact piecewise-constant influx rate I_0 (mg/h) on [t_{i-1}, t_i] that
+    // produced nextBase from prevBase under baseline elimination baseKe.
+    final i0Rate = oneMinus0 > 1e-8
+        ? baseKe * (nextBase - prevBase * decay0) / oneMinus0
+        : (nextBase - prevBase) / dt + baseKe * 0.5 * (prevBase + nextBase);
+
+    final tMid = 0.5 * (timeH[i - 1] + timeH[i]);
+    final inMult = influxMultAt(tMid);
+    final keEff = math.max(1e-6, baseKe * keMultAt(tMid));
+    final decayEff = math.exp(-keEff * dt);
+    final oneMinusEff = 1.0 - decayEff;
+    final gainEff = oneMinusEff > 1e-8 ? (oneMinusEff / keEff) : dt;
+
+    // Scale positive absorption/formation influx by inMult; preserve any tiny
+    // negative two-compartment distribution redistribution unscaled.
+    final effRate = i0Rate >= 0 ? i0Rate * inMult : i0Rate;
+    curMod = math.max(0.0, curMod * decayEff + effRate * gainEff);
+    unmodulatedMg[i] = curMod;
+    prevBase = nextBase;
+  }
+}
+
+_DoseKernel _wrapLagAndConsumption(
+  _DoseKernel base,
+  double lagH,
+  double consumptionH,
+) {
+  if (lagH <= 1e-9 && consumptionH <= 1e-6) return base;
+  return (
+    evalAmount: (tau, doseMg) => convolveOverConsumption(
+      tau: tau - lagH,
+      consumptionDurationH: consumptionH,
+      evalBolus: (u) => base.evalAmount(u, doseMg),
+    ),
+    maxTau: base.maxTau > 0 ? base.maxTau + lagH + consumptionH : 0.0,
+    betaTargetUnreachable: base.betaTargetUnreachable,
+    betaTargetNearSingular: base.betaTargetNearSingular,
   );
 }
 
@@ -1316,6 +1718,13 @@ _DoseKernel _buildDoseKernel(
     }
   }
 
+  final mealLagH = resolveMealOnsetLagH(
+    route: route,
+    drug: drug,
+    extras: extras,
+  );
+  final consumptionH = math.max(0.0, extras?.consumptionDurationH ?? 0.0);
+
   double horizonFromRate(double minRate, [double floorH = 168.0]) {
     if (!minRate.isFinite || minRate <= 0) return 24.0 * 60.0;
     return math.max(floorH, math.min(24.0 * 240.0, 16.0 / minRate));
@@ -1367,6 +1776,46 @@ _DoseKernel _buildDoseKernel(
     );
   }
 
+  // Multi-phase oral extended-release formulation (`spec/30` §30.15):
+  // dual-bead XR (Adderall XR, Focalin XR, Ritalin LA), triple-bead
+  // (Mydayis), OROS ascending zero-order (Concerta), and slow-prodrug combos
+  // (Azstarys).
+  if ((route == 'oral' || route == 'po') && drug.releaseProfile != null) {
+    final profile = drug.releaseProfile!;
+    final ke = _systemicKe(
+      mergedParams,
+      alloFactor: alloFactor,
+      halfLifeApparent: halfLifeApparent,
+    );
+    final rawKa = mergedParams['ka'];
+    final baseKa = (rawKa != null && rawKa.isFinite && rawKa > 0) ? rawKa : 1.2;
+    final baseF = mergedParams['bioavailability'] ?? 1.0;
+    final bounds = releaseProfileHorizonBounds(
+      profile: profile,
+      baseKa: baseKa,
+      ke: ke,
+      mealLagH: mealLagH,
+      consumptionDurationH: consumptionH,
+    );
+    return (
+      evalAmount: (tau, doseMg) => releaseProfileAmount(
+        tau: tau,
+        doseMg: doseMg,
+        profile: profile,
+        baseKa: baseKa,
+        ke: ke,
+        baseF: baseF,
+        molarFactor: molarFactor,
+        mealLagH: mealLagH,
+        consumptionDurationH: consumptionH,
+      ),
+      maxTau:
+          bounds.maxLagPlusSpanH + horizonFromRate(bounds.minRate, 24.0 * 7),
+      betaTargetUnreachable: false,
+      betaTargetNearSingular: false,
+    );
+  }
+
   if (route == 'sublingual' && routeOverride?['sublingual_dual'] == 1) {
     final k3 = _systemicKe(
       mergedParams,
@@ -1379,18 +1828,22 @@ _DoseKernel _buildDoseKernel(
       (oralK2 != null && oralK2 > 0) ? oralK2 : double.infinity,
       k3,
     ];
-    return (
-      evalAmount: (tau, doseMg) => sublingualDualAmount(
-        tau,
-        doseMg,
-        mergedParams,
-        molarFactor,
-        extras,
-        k3,
+    return _wrapLagAndConsumption(
+      (
+        evalAmount: (tau, doseMg) => sublingualDualAmount(
+          tau,
+          doseMg,
+          mergedParams,
+          molarFactor,
+          extras,
+          k3,
+        ),
+        maxTau: horizonFromRate(slowRates.reduce(math.min), 24.0 * 7),
+        betaTargetUnreachable: false,
+        betaTargetNearSingular: false,
       ),
-      maxTau: horizonFromRate(slowRates.reduce(math.min), 24.0 * 7),
-      betaTargetUnreachable: false,
-      betaTargetNearSingular: false,
+      mealLagH,
+      consumptionH,
     );
   }
 
@@ -1402,11 +1855,15 @@ _DoseKernel _buildDoseKernel(
       halfLifeApparent: halfLifeApparent,
     );
     final f = gelSiteBioavailability(mergedParams, extras) * molarFactor;
-    return (
-      evalAmount: (tau, doseMg) => stable2StepAmount(tau, doseMg, f, ka, k3),
-      maxTau: horizonFromRate(math.min(ka, k3), 24.0 * 7),
-      betaTargetUnreachable: false,
-      betaTargetNearSingular: false,
+    return _wrapLagAndConsumption(
+      (
+        evalAmount: (tau, doseMg) => stable2StepAmount(tau, doseMg, f, ka, k3),
+        maxTau: horizonFromRate(math.min(ka, k3), 24.0 * 7),
+        betaTargetUnreachable: false,
+        betaTargetNearSingular: false,
+      ),
+      mealLagH,
+      consumptionH,
     );
   }
 
@@ -1418,11 +1875,15 @@ _DoseKernel _buildDoseKernel(
         ? (math.ln2 / hl) * (halfLifeApparent ? 1.0 : alloFactor)
         : _systemicKe(mergedParams, alloFactor: alloFactor);
     final f = (mergedParams['bioavailability'] ?? 1.0) * molarFactor;
-    return (
-      evalAmount: (tau, doseMg) => ivBolusAmount(tau, doseMg, ke, f),
-      maxTau: horizonFromRate(ke, 24.0 * 7),
-      betaTargetUnreachable: false,
-      betaTargetNearSingular: false,
+    return _wrapLagAndConsumption(
+      (
+        evalAmount: (tau, doseMg) => ivBolusAmount(tau, doseMg, ke, f),
+        maxTau: horizonFromRate(ke, 24.0 * 7),
+        betaTargetUnreachable: false,
+        betaTargetNearSingular: false,
+      ),
+      mealLagH,
+      consumptionH,
     );
   }
 
@@ -1451,18 +1912,22 @@ _DoseKernel _buildDoseKernel(
       final minRate = candidates.isNotEmpty
           ? candidates.reduce(math.min)
           : 0.005;
-      return (
-        evalAmount: (tau, doseMg) => depotInjectionAmount(
-          tau,
-          doseMg,
-          mergedParams,
-          molarFactor,
-          k3Override: k3,
-          k1Scale: k1Scale,
+      return _wrapLagAndConsumption(
+        (
+          evalAmount: (tau, doseMg) => depotInjectionAmount(
+            tau,
+            doseMg,
+            mergedParams,
+            molarFactor,
+            k3Override: k3,
+            k1Scale: k1Scale,
+          ),
+          maxTau: horizonFromRate(minRate, 24.0 * 21),
+          betaTargetUnreachable: false,
+          betaTargetNearSingular: false,
         ),
-        maxTau: horizonFromRate(minRate, 24.0 * 21),
-        betaTargetUnreachable: false,
-        betaTargetNearSingular: false,
+        mealLagH,
+        consumptionH,
       );
     }
 
@@ -1479,17 +1944,21 @@ _DoseKernel _buildDoseKernel(
         (oralK2 != null && oralK2 > 0) ? oralK2 : double.infinity,
         k3,
       ];
-      return (
-        evalAmount: (tau, doseMg) => depotOralAmount(
-          tau,
-          doseMg,
-          mergedParams,
-          molarFactor,
-          k3Override: k3,
+      return _wrapLagAndConsumption(
+        (
+          evalAmount: (tau, doseMg) => depotOralAmount(
+            tau,
+            doseMg,
+            mergedParams,
+            molarFactor,
+            k3Override: k3,
+          ),
+          maxTau: horizonFromRate(rates.reduce(math.min), 24.0 * 7),
+          betaTargetUnreachable: false,
+          betaTargetNearSingular: false,
         ),
-        maxTau: horizonFromRate(rates.reduce(math.min), 24.0 * 7),
-        betaTargetUnreachable: false,
-        betaTargetNearSingular: false,
+        mealLagH,
+        consumptionH,
       );
     }
 
@@ -1504,12 +1973,16 @@ _DoseKernel _buildDoseKernel(
         model.ka > 0 ? model.ka : double.infinity,
         model.ke > 0 ? model.ke : double.infinity,
       );
-      return (
-        evalAmount: (tau, doseMg) =>
-            oneCompartmentAmount(tau, doseMg * molarFactor, model),
-        maxTau: horizonFromRate(minRate, 24.0 * 7),
-        betaTargetUnreachable: false,
-        betaTargetNearSingular: false,
+      return _wrapLagAndConsumption(
+        (
+          evalAmount: (tau, doseMg) =>
+              oneCompartmentAmount(tau, doseMg * molarFactor, model),
+          maxTau: horizonFromRate(minRate, 24.0 * 7),
+          betaTargetUnreachable: false,
+          betaTargetNearSingular: false,
+        ),
+        mealLagH,
+        consumptionH,
       );
     }
 
@@ -1519,20 +1992,24 @@ _DoseKernel _buildDoseKernel(
       halfLifeApparent: halfLifeApparent,
       preferredKeys: const ['oral_ke', 'k_clear'],
     );
-    return (
-      evalAmount: (tau, doseMg) => depotOralAmount(
-        tau,
-        doseMg,
-        mergedParams,
-        molarFactor,
-        k3Override: k3,
+    return _wrapLagAndConsumption(
+      (
+        evalAmount: (tau, doseMg) => depotOralAmount(
+          tau,
+          doseMg,
+          mergedParams,
+          molarFactor,
+          k3Override: k3,
+        ),
+        maxTau: horizonFromRate(
+          math.min(mergedParams['oral_ka'] ?? 0.32, k3),
+          24.0 * 7,
+        ),
+        betaTargetUnreachable: false,
+        betaTargetNearSingular: false,
       ),
-      maxTau: horizonFromRate(
-        math.min(mergedParams['oral_ka'] ?? 0.32, k3),
-        24.0 * 7,
-      ),
-      betaTargetUnreachable: false,
-      betaTargetNearSingular: false,
+      mealLagH,
+      consumptionH,
     );
   }
 
@@ -1543,23 +2020,27 @@ _DoseKernel _buildDoseKernel(
       halfLifeApparent: halfLifeApparent,
       preferredKeys: const ['oral_ke', 'k_clear'],
     );
-    return (
-      evalAmount: (tau, doseMg) => depotOralAmount(
-        tau,
-        doseMg,
-        mergedParams,
-        molarFactor,
-        k3Override: k3,
-      ),
-      maxTau: horizonFromRate(
-        math.min(
-          math.min(mergedParams['oral_ka'] ?? 0.32, mergedParams['oral_k2']!),
-          k3,
+    return _wrapLagAndConsumption(
+      (
+        evalAmount: (tau, doseMg) => depotOralAmount(
+          tau,
+          doseMg,
+          mergedParams,
+          molarFactor,
+          k3Override: k3,
         ),
-        24.0 * 7,
+        maxTau: horizonFromRate(
+          math.min(
+            math.min(mergedParams['oral_ka'] ?? 0.32, mergedParams['oral_k2']!),
+            k3,
+          ),
+          24.0 * 7,
+        ),
+        betaTargetUnreachable: false,
+        betaTargetNearSingular: false,
       ),
-      betaTargetUnreachable: false,
-      betaTargetNearSingular: false,
+      mealLagH,
+      consumptionH,
     );
   }
 
@@ -1575,19 +2056,23 @@ _DoseKernel _buildDoseKernel(
       math.min(mergedParams['ka'] ?? 0.5, alpha),
       beta,
     );
-    return (
-      evalAmount: (tau, doseMg) => biExponentialAmount(
-        tau,
-        doseMg,
-        mergedParams,
-        molarFactor,
-        weightKg: weightKg,
-        alloFactor: alloFactor,
-        halfLifeApparent: halfLifeApparent,
+    return _wrapLagAndConsumption(
+      (
+        evalAmount: (tau, doseMg) => biExponentialAmount(
+          tau,
+          doseMg,
+          mergedParams,
+          molarFactor,
+          weightKg: weightKg,
+          alloFactor: alloFactor,
+          halfLifeApparent: halfLifeApparent,
+        ),
+        maxTau: horizonFromRate(minRate, 24.0 * 7),
+        betaTargetUnreachable: false,
+        betaTargetNearSingular: false,
       ),
-      maxTau: horizonFromRate(minRate, 24.0 * 7),
-      betaTargetUnreachable: false,
-      betaTargetNearSingular: false,
+      mealLagH,
+      consumptionH,
     );
   }
 
@@ -1604,12 +2089,16 @@ _DoseKernel _buildDoseKernel(
       ),
       model.beta > 0 ? model.beta : double.infinity,
     );
-    return (
-      evalAmount: (tau, doseMg) =>
-          twoCompartmentAmount(tau, doseMg * molarFactor, model),
-      maxTau: horizonFromRate(minRate, 24.0 * 7),
-      betaTargetUnreachable: model.betaTargetUnreachable,
-      betaTargetNearSingular: model.betaTargetNearSingular,
+    return _wrapLagAndConsumption(
+      (
+        evalAmount: (tau, doseMg) =>
+            twoCompartmentAmount(tau, doseMg * molarFactor, model),
+        maxTau: horizonFromRate(minRate, 24.0 * 7),
+        betaTargetUnreachable: model.betaTargetUnreachable,
+        betaTargetNearSingular: model.betaTargetNearSingular,
+      ),
+      mealLagH,
+      consumptionH,
     );
   }
 
@@ -1624,18 +2113,23 @@ _DoseKernel _buildDoseKernel(
     model.ka > 0 ? model.ka : double.infinity,
     model.ke > 0 ? model.ke : double.infinity,
   );
-  return (
-    evalAmount: (tau, doseMg) =>
-        oneCompartmentAmount(tau, doseMg * molarFactor, model),
-    maxTau: horizonFromRate(minRate, 24.0 * 7),
-    betaTargetUnreachable: false,
-    betaTargetNearSingular: false,
+  return _wrapLagAndConsumption(
+    (
+      evalAmount: (tau, doseMg) =>
+          oneCompartmentAmount(tau, doseMg * molarFactor, model),
+      maxTau: horizonFromRate(minRate, 24.0 * 7),
+      betaTargetUnreachable: false,
+      betaTargetNearSingular: false,
+    ),
+    mealLagH,
+    consumptionH,
   );
 }
 
 _DoseKernel? _buildActiveMetaboliteKernel({
   required DrugRecord drug,
   required String route,
+  DoseExtras? extras,
   required double molarFactor,
   required double alloFactor,
   required double parentVdPerKg,
@@ -1714,25 +2208,36 @@ _DoseKernel? _buildActiveMetaboliteKernel({
       ? 24.0 * 60.0
       : math.max(24.0 * 7.0, math.min(24.0 * 240.0, 16.0 / minRate));
 
-  return (
-    evalAmount: (tau, doseMg) =>
-        activeMetaboliteAmount(
-          tau: tau,
-          doseMg: doseMg,
-          parentF: parentF,
-          ka: ka,
-          parentKe: parentKe,
-          kElimMet: kElimMet,
-          formationFrac: met.formationFrac,
-          molarMassRatio: mwRatio,
-          isIvBolus: isIvBolus,
-          presystemic: usePresystemic,
-          oralAbsorptionFrac: effectiveFa,
-        ) *
-        physicalMassScale,
-    maxTau: maxTau,
-    betaTargetUnreachable: false,
-    betaTargetNearSingular: false,
+  final mealLagH = resolveMealOnsetLagH(
+    route: route,
+    drug: drug,
+    extras: extras,
+  );
+  final consumptionH = math.max(0.0, extras?.consumptionDurationH ?? 0.0);
+
+  return _wrapLagAndConsumption(
+    (
+      evalAmount: (tau, doseMg) =>
+          activeMetaboliteAmount(
+            tau: tau,
+            doseMg: doseMg,
+            parentF: parentF,
+            ka: ka,
+            parentKe: parentKe,
+            kElimMet: kElimMet,
+            formationFrac: met.formationFrac,
+            molarMassRatio: mwRatio,
+            isIvBolus: isIvBolus,
+            presystemic: usePresystemic,
+            oralAbsorptionFrac: effectiveFa,
+          ) *
+          physicalMassScale,
+      maxTau: maxTau,
+      betaTargetUnreachable: false,
+      betaTargetNearSingular: false,
+    ),
+    mealLagH,
+    consumptionH,
   );
 }
 

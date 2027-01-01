@@ -6,9 +6,11 @@ import '../units.dart';
 import 'ddi_types.dart';
 import 'dosage_tiers.dart';
 import 'effect_curve.dart';
+import 'mechanistic_cyp_and_depression.dart';
 
 export 'ddi_types.dart';
 export 'dosage_tiers.dart';
+export 'mechanistic_cyp_and_depression.dart';
 
 class DdiConfig {
   const DdiConfig({
@@ -1302,12 +1304,13 @@ List<ActiveDdiWarning> evaluateActiveInteractions(
   final endHByDrug = <String, double>{};
   final drugById = <String, DrugRecord>{};
   final classesById = <String, List<String>>{};
+  final cypEndHByDrug = <String, ({DrugRecord drug, double activeUntilH})>{};
 
   for (final d in doses) {
     final drug = getDrug(d.drugId);
     if (drug == null) continue;
     final ddiClasses = classifyDrugDdiClasses(drug);
-    if (ddiClasses.isEmpty) continue;
+    if (ddiClasses.isEmpty && drug.cypRoles.isEmpty) continue;
     if (refNowH < d.timestamp) continue;
     final endH = resolveDoseActiveEndH(
       drug,
@@ -1317,6 +1320,14 @@ List<ActiveDdiWarning> evaluateActiveInteractions(
       weightKg: effectiveWeightKg,
     );
     if (refNowH > endH) continue;
+
+    if (drug.cypRoles.isNotEmpty) {
+      final prevCyp = cypEndHByDrug[drug.drugId];
+      if (prevCyp == null || endH > prevCyp.activeUntilH) {
+        cypEndHByDrug[drug.drugId] = (drug: drug, activeUntilH: endH);
+      }
+    }
+    if (ddiClasses.isEmpty) continue;
 
     // Key by the resolved record's id so doses recorded under an alias
     // entry and its canonical entry merge into one participant instead of
@@ -1373,7 +1384,21 @@ List<ActiveDdiWarning> evaluateActiveInteractions(
     }
   }
 
-  return _aggregateEvaluatedPairs(pairHits);
+  final aggregated = _aggregateEvaluatedPairs(pairHits);
+  if (cypEndHByDrug.length < 2) return aggregated;
+  final cypWarnings = buildActiveMechanisticCypWarnings(
+    activeDrugs: cypEndHByDrug.values.toList(),
+  );
+  if (cypWarnings.isEmpty) return aggregated;
+  final merged = [...aggregated, ...cypWarnings]
+    ..sort((a, b) {
+      final cmp = _kSeverityRank[b.severity]!.compareTo(
+        _kSeverityRank[a.severity]!,
+      );
+      if (cmp != 0) return cmp;
+      return b.participants.length.compareTo(a.participants.length);
+    });
+  return merged;
 }
 
 List<ActiveDdiWarning> evaluateCandidateInteractions({
@@ -1390,7 +1415,7 @@ List<ActiveDdiWarning> evaluateCandidateInteractions({
 }) {
   final effectiveWeightKg = physiology?.safeWeightKg ?? weightKg;
   final candidateClasses = classifyDrugDdiClasses(candidateDrug);
-  if (candidateClasses.isEmpty ||
+  if ((candidateClasses.isEmpty && candidateDrug.cypRoles.isEmpty) ||
       candidateRoute.toLowerCase() == 'patchremove') {
     return const [];
   }
@@ -1426,30 +1451,40 @@ List<ActiveDdiWarning> evaluateCandidateInteractions({
     evalTimeH: candidateTimeH,
     weightKg: effectiveWeightKg,
   );
-  final candidateCtx = _ActiveDrugDoseContext(
-    drug: candidateDrug,
-    ddiClass: candidateClasses.first,
-    ddiClasses: candidateClasses,
-    endH: candidateEndH,
-    doseTier: candidateLoad.tier,
-    tierLoad: candidateLoad.tierLoad,
-    hasMeasuredDose: candidateLoad.hasMeasuredDose,
-  );
+  final candidateCtx = candidateClasses.isEmpty
+      ? null
+      : _ActiveDrugDoseContext(
+          drug: candidateDrug,
+          ddiClass: candidateClasses.first,
+          ddiClasses: candidateClasses,
+          endH: candidateEndH,
+          doseTier: candidateLoad.tier,
+          tierLoad: candidateLoad.tierLoad,
+          hasMeasuredDose: candidateLoad.hasMeasuredDose,
+        );
 
   final otherDosesByDrug = <String, List<DoseRecord>>{};
   final otherOverlapEndByDrug = <String, double>{};
   final otherDrugById = <String, DrugRecord>{};
   final otherClassesById = <String, List<String>>{};
+  final cypOthers = <String, ({DrugRecord drug, double activeUntilH})>{};
 
   for (final d in existingDoses) {
     if (d.drugId == candidateDrug.drugId) continue;
     final other = getDrug(d.drugId);
     if (other == null || other.drugId == candidateDrug.drugId) continue;
     final otherClasses = classifyDrugDdiClasses(other);
-    if (otherClasses.isEmpty) continue;
+    if (otherClasses.isEmpty && other.cypRoles.isEmpty) continue;
     final otherEndH = resolveDoseActiveEndH(other, d, allDoses: existingDoses);
     if (candidateTimeH <= otherEndH && d.timestamp <= candidateEndH) {
       final overlapEnd = math.min(candidateEndH, otherEndH);
+      if (other.cypRoles.isNotEmpty) {
+        final prevCyp = cypOthers[other.drugId];
+        if (prevCyp == null || overlapEnd > prevCyp.activeUntilH) {
+          cypOthers[other.drugId] = (drug: other, activeUntilH: overlapEnd);
+        }
+      }
+      if (otherClasses.isEmpty) continue;
       otherDrugById[other.drugId] = other;
       otherClassesById[other.drugId] = otherClasses;
       otherDosesByDrug.putIfAbsent(other.drugId, () => []).add(d);
@@ -1461,36 +1496,60 @@ List<ActiveDdiWarning> evaluateCandidateInteractions({
   }
 
   final pairHits = <_EvaluatedPairHit>[];
-  for (final entry in otherDosesByDrug.entries) {
-    final other = otherDrugById[entry.key]!;
-    final otherClasses = otherClassesById[entry.key]!;
+  if (candidateCtx != null) {
+    for (final entry in otherDosesByDrug.entries) {
+      final other = otherDrugById[entry.key]!;
+      final otherClasses = otherClassesById[entry.key]!;
 
-    final otherLoad = _evaluateActiveDrugLoad(
-      drug: other,
-      activeDoses: entry.value,
-      evalTimeH: candidateTimeH,
-      weightKg: effectiveWeightKg,
-    );
-    final otherCtx = _ActiveDrugDoseContext(
-      drug: other,
-      ddiClass: otherClasses.first,
-      ddiClasses: otherClasses,
-      endH: otherOverlapEndByDrug[entry.key]!,
-      doseTier: otherLoad.tier,
-      tierLoad: otherLoad.tierLoad,
-      hasMeasuredDose: otherLoad.hasMeasuredDose,
-    );
-    pairHits.addAll(
-      _evaluatePairHits(
-        itemA: candidateCtx,
-        itemB: otherCtx,
-        config: config,
-        overlapEndH: otherOverlapEndByDrug[entry.key]!,
-      ),
-    );
+      final otherLoad = _evaluateActiveDrugLoad(
+        drug: other,
+        activeDoses: entry.value,
+        evalTimeH: candidateTimeH,
+        weightKg: effectiveWeightKg,
+      );
+      final otherCtx = _ActiveDrugDoseContext(
+        drug: other,
+        ddiClass: otherClasses.first,
+        ddiClasses: otherClasses,
+        endH: otherOverlapEndByDrug[entry.key]!,
+        doseTier: otherLoad.tier,
+        tierLoad: otherLoad.tierLoad,
+        hasMeasuredDose: otherLoad.hasMeasuredDose,
+      );
+      pairHits.addAll(
+        _evaluatePairHits(
+          itemA: candidateCtx,
+          itemB: otherCtx,
+          config: config,
+          overlapEndH: otherOverlapEndByDrug[entry.key]!,
+        ),
+      );
+    }
   }
 
-  return _aggregateEvaluatedPairs(pairHits, leadDrugId: candidateDrug.drugId);
+  final classWarnings = _aggregateEvaluatedPairs(
+    pairHits,
+    leadDrugId: candidateDrug.drugId,
+  );
+  if (candidateDrug.cypRoles.isEmpty || cypOthers.isEmpty) return classWarnings;
+
+  final candCypWarnings = <ActiveDdiWarning>[];
+  for (final otherEntry in cypOthers.values) {
+    final pairCyp = buildActiveMechanisticCypWarnings(
+      activeDrugs: [
+        (drug: candidateDrug, activeUntilH: candidateEndH),
+        otherEntry,
+      ],
+    );
+    candCypWarnings.addAll(pairCyp);
+  }
+  if (candCypWarnings.isEmpty) return classWarnings;
+  final merged = [...classWarnings, ...candCypWarnings]
+    ..sort(
+      (a, b) =>
+          _kSeverityRank[b.severity]!.compareTo(_kSeverityRank[a.severity]!),
+    );
+  return merged;
 }
 
 List<ActiveDdiWarning> evaluateBatchCandidateInteractions({
@@ -1515,15 +1574,23 @@ List<ActiveDdiWarning> evaluateBatchCandidateInteractions({
       ),
   ];
 
+  final candidateDrugById = <String, DrugRecord>{
+    for (final c in candidates) c.drug.drugId: c.drug,
+  };
+  DrugRecord? resolveAnyDrug(String id) => getDrug(id) ?? candidateDrugById[id];
+
   // Collect all unique overlapping pairs involving at least one candidate,
   // then aggregate once across the whole batch so a multi-drug regimen never
   // emits duplicate overlapping cluster cards.
   final pairHits = <_EvaluatedPairHit>[];
   final seenPairs = <String>{};
+  final batchCypWarnings = <ActiveDdiWarning>[];
+  final seenCypPairs = <String>{};
 
   for (final cand in candidates) {
     final candClasses = classifyDrugDdiClasses(cand.drug);
-    if (candClasses.isEmpty || cand.route.toLowerCase() == 'patchremove') {
+    if ((candClasses.isEmpty && cand.drug.cypRoles.isEmpty) ||
+        cand.route.toLowerCase() == 'patchremove') {
       continue;
     }
     final probeDose = DoseRecord(
@@ -1552,27 +1619,30 @@ List<ActiveDdiWarning> evaluateBatchCandidateInteractions({
       evalTimeH: cand.timeH,
       weightKg: weightKg,
     );
-    final candCtx = _ActiveDrugDoseContext(
-      drug: cand.drug,
-      ddiClass: candClasses.first,
-      ddiClasses: candClasses,
-      endH: candEndH,
-      doseTier: candLoad.tier,
-      tierLoad: candLoad.tierLoad,
-      hasMeasuredDose: candLoad.hasMeasuredDose,
-    );
+    final candCtx = candClasses.isEmpty
+        ? null
+        : _ActiveDrugDoseContext(
+            drug: cand.drug,
+            ddiClass: candClasses.first,
+            ddiClasses: candClasses,
+            endH: candEndH,
+            doseTier: candLoad.tier,
+            tierLoad: candLoad.tierLoad,
+            hasMeasuredDose: candLoad.hasMeasuredDose,
+          );
 
     final otherDosesByDrug = <String, List<DoseRecord>>{};
     final otherOverlapByDrug = <String, double>{};
     final otherDrugById = <String, DrugRecord>{};
     final otherClassesById = <String, List<String>>{};
+    final cypOthers = <String, ({DrugRecord drug, double activeUntilH})>{};
 
     for (final d in syntheticDoses) {
       if (d.drugId == cand.drug.drugId) continue;
-      final other = getDrug(d.drugId);
+      final other = resolveAnyDrug(d.drugId);
       if (other == null || other.drugId == cand.drug.drugId) continue;
       final otherClasses = classifyDrugDdiClasses(other);
-      if (otherClasses.isEmpty) continue;
+      if (otherClasses.isEmpty && other.cypRoles.isEmpty) continue;
       final otherEndH = resolveDoseActiveEndH(
         other,
         d,
@@ -1580,6 +1650,13 @@ List<ActiveDdiWarning> evaluateBatchCandidateInteractions({
       );
       if (cand.timeH <= otherEndH && d.timestamp <= candEndH) {
         final overlapEnd = math.min(candEndH, otherEndH);
+        if (cand.drug.cypRoles.isNotEmpty && other.cypRoles.isNotEmpty) {
+          final prevCyp = cypOthers[other.drugId];
+          if (prevCyp == null || overlapEnd > prevCyp.activeUntilH) {
+            cypOthers[other.drugId] = (drug: other, activeUntilH: overlapEnd);
+          }
+        }
+        if (otherClasses.isEmpty) continue;
         otherDrugById[other.drugId] = other;
         otherClassesById[other.drugId] = otherClasses;
         otherDosesByDrug.putIfAbsent(other.drugId, () => []).add(d);
@@ -1590,38 +1667,62 @@ List<ActiveDdiWarning> evaluateBatchCandidateInteractions({
       }
     }
 
-    for (final entry in otherDosesByDrug.entries) {
-      final other = otherDrugById[entry.key]!;
-      final otherClasses = otherClassesById[entry.key]!;
-      final ids = [cand.drug.drugId, other.drugId]..sort();
-      final pairKey = ids.join('::');
-      if (!seenPairs.add(pairKey)) continue;
+    if (cand.drug.cypRoles.isNotEmpty) {
+      for (final otherEntry in cypOthers.values) {
+        final ids = [cand.drug.drugId, otherEntry.drug.drugId]..sort();
+        if (!seenCypPairs.add(ids.join('::'))) continue;
+        batchCypWarnings.addAll(
+          buildActiveMechanisticCypWarnings(
+            activeDrugs: [
+              (drug: cand.drug, activeUntilH: candEndH),
+              otherEntry,
+            ],
+          ),
+        );
+      }
+    }
 
-      final otherLoad = _evaluateActiveDrugLoad(
-        drug: other,
-        activeDoses: entry.value,
-        evalTimeH: cand.timeH,
-        weightKg: weightKg,
-      );
-      final otherCtx = _ActiveDrugDoseContext(
-        drug: other,
-        ddiClass: otherClasses.first,
-        ddiClasses: otherClasses,
-        endH: otherOverlapByDrug[entry.key]!,
-        doseTier: otherLoad.tier,
-        tierLoad: otherLoad.tierLoad,
-        hasMeasuredDose: otherLoad.hasMeasuredDose,
-      );
-      pairHits.addAll(
-        _evaluatePairHits(
-          itemA: candCtx,
-          itemB: otherCtx,
-          config: config,
-          overlapEndH: otherOverlapByDrug[entry.key]!,
-        ),
-      );
+    if (candCtx != null) {
+      for (final entry in otherDosesByDrug.entries) {
+        final other = otherDrugById[entry.key]!;
+        final otherClasses = otherClassesById[entry.key]!;
+        final ids = [cand.drug.drugId, other.drugId]..sort();
+        final pairKey = ids.join('::');
+        if (!seenPairs.add(pairKey)) continue;
+
+        final otherLoad = _evaluateActiveDrugLoad(
+          drug: other,
+          activeDoses: entry.value,
+          evalTimeH: cand.timeH,
+          weightKg: weightKg,
+        );
+        final otherCtx = _ActiveDrugDoseContext(
+          drug: other,
+          ddiClass: otherClasses.first,
+          ddiClasses: otherClasses,
+          endH: otherOverlapByDrug[entry.key]!,
+          doseTier: otherLoad.tier,
+          tierLoad: otherLoad.tierLoad,
+          hasMeasuredDose: otherLoad.hasMeasuredDose,
+        );
+        pairHits.addAll(
+          _evaluatePairHits(
+            itemA: candCtx,
+            itemB: otherCtx,
+            config: config,
+            overlapEndH: otherOverlapByDrug[entry.key]!,
+          ),
+        );
+      }
     }
   }
 
-  return _aggregateEvaluatedPairs(pairHits);
+  final classWarnings = _aggregateEvaluatedPairs(pairHits);
+  if (batchCypWarnings.isEmpty) return classWarnings;
+  final merged = [...classWarnings, ...batchCypWarnings]
+    ..sort(
+      (a, b) =>
+          _kSeverityRank[b.severity]!.compareTo(_kSeverityRank[a.severity]!),
+    );
+  return merged;
 }

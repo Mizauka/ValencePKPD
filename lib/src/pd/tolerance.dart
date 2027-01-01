@@ -5,7 +5,10 @@ import '../types.dart';
 import '../units.dart';
 import 'ddi.dart';
 import 'effect_curve.dart';
+import 'layered_tolerance.dart';
 import 'therapeutic_range.dart';
+
+export 'layered_tolerance.dart';
 
 enum ToleranceBuildSpeed {
   immediate,
@@ -89,6 +92,7 @@ class SubstanceToleranceState {
     this.estimatedZeroTimeH,
     this.effectiveKRec,
     required this.crossTolerantDrugNames,
+    this.layered,
   });
 
   final String drugId;
@@ -123,6 +127,10 @@ class SubstanceToleranceState {
   final double? effectiveKRec;
   final List<String> crossTolerantDrugNames;
 
+  /// Multi-timescale log-shift tolerance snapshot (`acute` / `adaptive` / `deep`
+  /// / `synthesis` + differential safety endpoint & cross-class modulation).
+  final LayeredToleranceSnapshot? layered;
+
   /// Available receptor sensitivity R(t_ref) in (0, 1].
   double get currentReceptorR => (1.0 - currentTolerance).clamp(0.0, 1.0);
 
@@ -134,7 +142,21 @@ class SubstanceToleranceState {
   /// (e.g. steep psychedelic tolerance near R ~ 0.017).
   double get ec50Multiplier => 1.0 / math.max(0.01, currentReceptorR);
 
-  bool get isActive => currentTolerance > 0.02;
+  /// Multi-timescale log-space `EC50` right-shift factor `exp(ln S)` when
+  /// [layered] is computed, falling back to [ec50Multiplier].
+  double get layeredShiftFactor => layered?.shiftFactorNow ?? ec50Multiplier;
+
+  /// Differential safety-endpoint `EC50` right-shift factor (e.g. opioid
+  /// respiratory depression or stimulant pressor load), or `null` when the
+  /// mechanism has no split safety endpoint.
+  double? get safetyShiftFactor => layered?.safetyShiftNow;
+
+  /// Overdose/toxicity vulnerability gap `layeredShiftFactor / safetyShiftFactor`
+  /// (`> 1.0` when desired effect tolerized more or recovered slower than the
+  /// safety endpoint).
+  double? get safetyVulnerabilityGap => layered?.safetyVulnerabilityGap;
+
+  bool get isActive => currentTolerance > 0.02 || (layered?.totalLnShiftNow ?? 0) > 0.02;
 
   /// Interpolates available receptor sensitivity R(t) at any epoch hour [timeH].
   double interpolateReceptorR(double timeH) {
@@ -1244,6 +1266,119 @@ List<SubstanceToleranceState> computeToleranceStates({
     sharedGroupPools[groupKey] = integratePool(contributors, effKRec);
   }
 
+  // Build causal 24 h dose-escalation ratio series & standalone occupancy series
+  // for the 3-timescale log-shift tolerance engine (`layered_tolerance.dart`).
+  final escalationByDrug = <String, List<double>>{};
+  final occByDrug = <String, List<double>>{};
+  final classByDrug = <String, ToleranceReceptorClass>{};
+
+  for (final entry in buckets.values) {
+    final drug = entry.drug;
+    final id = drug.drugId;
+    final cls = resolveToleranceReceptorClass(
+      drug,
+      crossToleranceGroup: entry.profile.crossToleranceGroup,
+    );
+    classByDrug[id] = cls;
+
+    final uVals = ownDrive[id]!;
+    occByDrug[id] = [
+      for (final u in uVals) u > 1e-9 ? (u / (1.0 + u)).clamp(0.0, 1.0) : 0.0,
+    ];
+
+    final sortedDoses = List<DoseRecord>.from(entry.doses)
+      ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
+    final firstRoute = sortedDoses.isNotEmpty ? sortedDoses.first.route : 'oral';
+    final ceilingMg = resolveHeavyEscalationCeilingMg(drug, firstRoute);
+    final escSeries = List<double>.filled(grid.length, 0.0);
+    if (ceilingMg != null && ceilingMg > 0) {
+      var left = 0;
+      var right = 0;
+      var rollingSum = 0.0;
+      for (var i = 0; i < grid.length; i++) {
+        final t = grid[i];
+        while (right < sortedDoses.length &&
+            sortedDoses[right].timestamp <= t) {
+          rollingSum += math.max(0.0, sortedDoses[right].doseAmount);
+          right++;
+        }
+        while (left < right && sortedDoses[left].timestamp < t - 24.0) {
+          rollingSum = math.max(0.0, rollingSum - sortedDoses[left].doseAmount);
+          left++;
+        }
+        escSeries[i] = rollingSum / ceilingMg;
+      }
+    }
+    escalationByDrug[id] = escSeries;
+  }
+
+  // Collect cross-class tolerance modulators (e.g. NMDA antagonists -> opioids).
+  final modulatorsByTargetClass =
+      <
+        ToleranceReceptorClass,
+        List<({String name, List<double> occupancyAtGrid, double muFactor})>
+      >{};
+  for (final entry in buckets.values) {
+    final drug = entry.drug;
+    final cls = classByDrug[drug.drugId]!;
+    final edges = resolveToleranceModulationEdges(drug, cls);
+    if (edges.isEmpty) continue;
+    final label = drug.zhName?.isNotEmpty == true ? drug.zhName! : drug.name;
+    final occ = occByDrug[drug.drugId]!;
+    for (final edge in edges) {
+      modulatorsByTargetClass
+          .putIfAbsent(edge.targetClass, () => [])
+          .add((name: label, occupancyAtGrid: occ, muFactor: edge.muFactor));
+    }
+  }
+
+  final byReceptorClass = <ToleranceReceptorClass, List<String>>{};
+  for (final entry in buckets.values) {
+    final cls = classByDrug[entry.drug.drugId]!;
+    if (cls != ToleranceReceptorClass.unknown) {
+      byReceptorClass.putIfAbsent(cls, () => []).add(entry.drug.drugId);
+    }
+  }
+
+  final sharedLayeredByClass =
+      <ToleranceReceptorClass, LayeredToleranceSnapshot>{};
+  for (final cEntry in byReceptorClass.entries) {
+    final cls = cEntry.key;
+    final memberIds = cEntry.value;
+    // Only share class-wide parameters when no member has custom layer ceiling
+    // overrides; per-drug overrides compute their own custom layered snapshot.
+    final anyCustomKinetics = memberIds.any((id) {
+      final tm = buckets[id]!.drug.toleranceModel;
+      return tm != null &&
+          (tm.acuteMax != null ||
+              tm.adaptiveMax != null ||
+              tm.deepMax != null ||
+              tm.synthesisMax != null);
+    });
+    if (anyCustomKinetics) continue;
+
+    final contributors = [
+      for (final id in memberIds)
+        (
+          driveU: ownDrive[id]!,
+          intrinsicEfficacy:
+              buckets[id]!.drug.toleranceModel?.intrinsicEfficacy ?? 1.0,
+          suppressesSynthesis: resolvesSerotoninSynthesisSuppression(
+            buckets[id]!.drug,
+            cls,
+          ),
+          escalationAtGrid: escalationByDrug[id]!,
+        ),
+    ];
+    sharedLayeredByClass[cls] = integrateLayeredTolerancePool(
+      grid: grid,
+      referenceTimeH: referenceTimeH,
+      params: layeredClassParameters(cls),
+      contributors: contributors,
+      modulators: modulatorsByTargetClass[cls] ?? const [],
+    );
+  }
+
   /// Searches forward along the integrated tolerance curve [tVals] after
   /// [referenceTimeH] for threshold crossings (`0.5 * currentTol` and `0.02`),
   /// falling back to analytical exponential tail extrapolation only past
@@ -1381,6 +1516,29 @@ List<SubstanceToleranceState> computeToleranceStates({
     final peakTol = pool.peakTol;
     final effKRec = pool.effKRec;
 
+    final cls = classByDrug[drug.drugId]!;
+    final layeredSnapshot =
+        sharedLayeredByClass[cls] ??
+        integrateLayeredTolerancePool(
+          grid: grid,
+          referenceTimeH: referenceTimeH,
+          params: resolveEffectiveLayeredParams(cls, drug.toleranceModel),
+          contributors: [
+            for (final id in (byReceptorClass[cls] ?? [drug.drugId]))
+              (
+                driveU: ownDrive[id]!,
+                intrinsicEfficacy:
+                    buckets[id]!.drug.toleranceModel?.intrinsicEfficacy ?? 1.0,
+                suppressesSynthesis: resolvesSerotoninSynthesisSuppression(
+                  buckets[id]!.drug,
+                  cls,
+                ),
+                escalationAtGrid: escalationByDrug[id]!,
+              ),
+          ],
+          modulators: modulatorsByTargetClass[cls] ?? const [],
+        );
+
     // Filter to display window if requested
     if (windowStartH != null && windowEndH != null) {
       final segIntersects = segments.any(
@@ -1390,7 +1548,7 @@ List<SubstanceToleranceState> computeToleranceStates({
       for (var i = 0; i < grid.length; i++) {
         if (grid[i] >= windowStartH &&
             grid[i] <= windowEndH &&
-            tVals[i] > 0.02) {
+            (tVals[i] > 0.02 || layeredSnapshot.shiftFactorSeries[i] > 1.02)) {
           curveVisible = true;
           break;
         }
@@ -1466,6 +1624,7 @@ List<SubstanceToleranceState> computeToleranceStates({
         estimatedZeroTimeH: estZero,
         effectiveKRec: effKRec,
         crossTolerantDrugNames: crossNames,
+        layered: layeredSnapshot,
       ),
     );
   }

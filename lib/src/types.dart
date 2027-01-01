@@ -1,3 +1,6 @@
+import 'pharmacology_specs.dart';
+export 'pharmacology_specs.dart';
+
 enum ModelType {
   oneCompartment('one_compartment'),
   twoCompartment('two_compartment'),
@@ -95,6 +98,8 @@ class DoseExtras {
     this.gelSite,
     this.releaseRateUgDay,
     this.patchWearH,
+    this.mealState,
+    this.consumptionDurationH,
   });
 
   final SublingualTier? sublingualTier;
@@ -103,6 +108,8 @@ class DoseExtras {
   final GelSite? gelSite;
   final double? releaseRateUgDay;
   final double? patchWearH;
+  final MealState? mealState;
+  final double? consumptionDurationH;
 
   DoseExtras copyWith({
     SublingualTier? sublingualTier,
@@ -111,6 +118,8 @@ class DoseExtras {
     GelSite? gelSite,
     double? releaseRateUgDay,
     double? patchWearH,
+    MealState? mealState,
+    double? consumptionDurationH,
   }) => DoseExtras(
     sublingualTier: sublingualTier ?? this.sublingualTier,
     sublingualHoldMin: sublingualHoldMin ?? this.sublingualHoldMin,
@@ -118,16 +127,40 @@ class DoseExtras {
     gelSite: gelSite ?? this.gelSite,
     releaseRateUgDay: releaseRateUgDay ?? this.releaseRateUgDay,
     patchWearH: patchWearH ?? this.patchWearH,
+    mealState: mealState ?? this.mealState,
+    consumptionDurationH: consumptionDurationH ?? this.consumptionDurationH,
   );
 
-  factory DoseExtras.fromJson(Map<String, dynamic> json) => DoseExtras(
-    sublingualTier: SublingualTier.fromId(json['sublingual_tier']?.toString()),
-    sublingualHoldMin: (json['sublingual_hold_min'] as num?)?.toDouble(),
-    sublingualTheta: (json['sublingual_theta'] as num?)?.toDouble(),
-    gelSite: GelSite.fromId(json['gel_site']?.toString()),
-    releaseRateUgDay: (json['release_rate_ug_day'] as num?)?.toDouble(),
-    patchWearH: (json['patch_wear_h'] as num?)?.toDouble(),
-  );
+  factory DoseExtras.fromJson(Map<String, dynamic> json) {
+    final rawDur =
+        (json['consumption_duration_h'] as num?)?.toDouble() ??
+        (json['consumptionDurationH'] as num?)?.toDouble();
+    return DoseExtras(
+      sublingualTier: SublingualTier.fromId(
+        json['sublingual_tier']?.toString() ??
+            json['sublingualTier']?.toString(),
+      ),
+      sublingualHoldMin: (json['sublingual_hold_min'] as num?)?.toDouble(),
+      sublingualTheta:
+          (json['sublingual_theta'] as num?)?.toDouble() ??
+          (json['sublingualTheta'] as num?)?.toDouble(),
+      gelSite: GelSite.fromId(
+        json['gel_site']?.toString() ?? json['gelSite']?.toString(),
+      ),
+      releaseRateUgDay:
+          (json['release_rate_ug_day'] as num?)?.toDouble() ??
+          (json['releaseRateUGPerDay'] as num?)?.toDouble(),
+      patchWearH:
+          (json['patch_wear_h'] as num?)?.toDouble() ??
+          (json['patchWearH'] as num?)?.toDouble(),
+      mealState: MealState.tryFromId(
+        json['meal_state']?.toString() ?? json['mealState']?.toString(),
+      ),
+      consumptionDurationH: (rawDur != null && rawDur.isFinite && rawDur > 0)
+          ? rawDur
+          : null,
+    );
+  }
 
   Map<String, dynamic> toJson() => {
     if (sublingualTier != null) 'sublingual_tier': sublingualTier!.id,
@@ -136,6 +169,9 @@ class DoseExtras {
     if (gelSite != null) 'gel_site': gelSite!.id,
     if (releaseRateUgDay != null) 'release_rate_ug_day': releaseRateUgDay,
     if (patchWearH != null) 'patch_wear_h': patchWearH,
+    if (mealState != null) 'meal_state': mealState!.id,
+    if (consumptionDurationH != null && consumptionDurationH! > 0)
+      'consumption_duration_h': consumptionDurationH,
   };
 }
 
@@ -818,6 +854,12 @@ class DrugRecord {
     this.ddiWashoutH,
     this.vdScalingMode,
     this.logP,
+    this.releaseProfile,
+    this.mealLagScale,
+    this.saturableKinetics,
+    this.cypRoles = const [],
+    this.toleranceModel,
+    this.sleepPharmacology,
     required this.source,
   });
 
@@ -991,6 +1033,35 @@ class DrugRecord {
   /// Optional octanol-water partition coefficient (`logP`) metadata used to
   /// derive adipose tissue partitioning when body composition is active (§30.12).
   final double? logP;
+
+  /// Optional multi-phase oral formulation release schedule (§30.15).
+  final ReleaseProfile? releaseProfile;
+
+  /// Optional gastric-emptying meal-lag scale factor (`[0, 5]`, default `1.0`,
+  /// §30.15).
+  final double? mealLagScale;
+
+  /// Optional general Michaelis-Menten saturable elimination or prodrug
+  /// bioactivation specification (§30.16).
+  final SaturableKineticsSpec? saturableKinetics;
+
+  /// Optional metabolic enzyme & transporter roles (§30.17).
+  final List<CypRoleSpec> cypRoles;
+
+  /// Optional 3-timescale log-shift tolerance overrides & modulation edges (§30.18).
+  final ToleranceModelSpec? toleranceModel;
+
+  /// Optional sleep-horizon, wearable HR coupling, and IIV overrides (§30.18).
+  final SleepPharmacologySpec? sleepPharmacology;
+
+  double get effectiveMealLagScale {
+    final top = mealLagScale;
+    if (top != null && top.isFinite && top >= 0) return top;
+    final nested = parameters['meal_lag_scale'];
+    if (nested != null && nested.isFinite && nested >= 0) return nested;
+    return 1.0;
+  }
+
   final DrugSource source;
 
   /// Whether the half-life in effect for [route] is apparent.
@@ -1464,6 +1535,30 @@ class DrugRecord {
       }
     }
 
+    double? mealLagScale;
+    if (raw.containsKey('meal_lag_scale') && raw['meal_lag_scale'] != null) {
+      final rawMealScale = raw['meal_lag_scale'];
+      if (rawMealScale is num &&
+          rawMealScale.toDouble().isFinite &&
+          rawMealScale.toDouble() >= 0.0 &&
+          rawMealScale.toDouble() <= 5.0) {
+        mealLagScale = rawMealScale.toDouble();
+      } else if (strict) {
+        throw FormatException(
+          'DrugRecord("$drugId") has invalid meal_lag_scale: $rawMealScale',
+        );
+      }
+    } else if (params.containsKey('meal_lag_scale')) {
+      final v = params['meal_lag_scale']!;
+      if (v >= 0.0 && v <= 5.0) {
+        mealLagScale = v;
+      } else if (strict) {
+        throw FormatException(
+          'DrugRecord("$drugId") parameters.meal_lag_scale out of [0, 5]: $v',
+        );
+      }
+    }
+
     return DrugRecord(
       drugId: drugId,
       name: name,
@@ -1517,6 +1612,32 @@ class DrugRecord {
       ddiWashoutH: ddiWashoutH,
       vdScalingMode: vdScalingMode,
       logP: logP,
+      releaseProfile: ReleaseProfile.parse(
+        raw['release_profile'],
+        drugId: drugId,
+        strict: strict,
+      ),
+      mealLagScale: mealLagScale,
+      saturableKinetics: SaturableKineticsSpec.parse(
+        raw['saturable_kinetics'],
+        drugId: drugId,
+        strict: strict,
+      ),
+      cypRoles: CypRoleSpec.parseList(
+        raw['cyp_roles'],
+        drugId: drugId,
+        strict: strict,
+      ),
+      toleranceModel: ToleranceModelSpec.parse(
+        raw['tolerance_model'],
+        drugId: drugId,
+        strict: strict,
+      ),
+      sleepPharmacology: SleepPharmacologySpec.parse(
+        raw['sleep_pharmacology'],
+        drugId: drugId,
+        strict: strict,
+      ),
       source:
           (raw['source'] == 'general' ||
               raw['source'] == 'hrt' ||
@@ -1606,6 +1727,16 @@ class DrugRecord {
     if (ddiWashoutH != null && ddiWashoutH! > 0) 'ddi_washout_h': ddiWashoutH,
     if (vdScalingMode != null) 'vd_scaling_mode': vdScalingMode!.id,
     if (logP != null && logP!.isFinite) 'log_p': logP,
+    if (releaseProfile != null) 'release_profile': releaseProfile!.toJson(),
+    if (mealLagScale != null && mealLagScale!.isFinite)
+      'meal_lag_scale': mealLagScale,
+    if (saturableKinetics != null)
+      'saturable_kinetics': saturableKinetics!.toJson(),
+    if (cypRoles.isNotEmpty)
+      'cyp_roles': [for (final r in cypRoles) r.toJson()],
+    if (toleranceModel != null) 'tolerance_model': toleranceModel!.toJson(),
+    if (sleepPharmacology != null)
+      'sleep_pharmacology': sleepPharmacology!.toJson(),
   };
 }
 
