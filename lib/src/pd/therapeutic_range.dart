@@ -624,10 +624,10 @@ const Map<String, TherapeuticRange> _kCuratedTherapeuticRanges = {
     unit: 'ng/mL',
   ),
   'journal_fluoxetine': TherapeuticRange(
-    lowMax: 50,
-    midMin: 50,
-    midMax: 250,
-    highMax: 500,
+    lowMax: 120,
+    midMin: 120,
+    midMax: 500,
+    highMax: 1000,
     unit: 'ng/mL',
   ),
   'journal_paroxetine': TherapeuticRange(
@@ -680,11 +680,12 @@ const Map<String, TherapeuticRange> _kCuratedTherapeuticRanges = {
     highMax: 160,
     unit: 'ng/mL',
   ),
+  // AGNP 2018 active moiety (bupropion + hydroxybupropion): 850–1500 ng/mL
   'journal_bupropion': TherapeuticRange(
-    lowMax: 10,
-    midMin: 10,
-    midMax: 100,
-    highMax: 200,
+    lowMax: 850,
+    midMin: 850,
+    midMax: 1500,
+    highMax: 2000,
     unit: 'ng/mL',
   ),
   'journal_trazodone': TherapeuticRange(
@@ -723,12 +724,13 @@ const Map<String, TherapeuticRange> _kCuratedTherapeuticRanges = {
     highMax: 300,
     unit: 'ng/mL',
   ),
-  // Mood Stabilizers
+  // Mood Stabilizers — serum contains dissociated Li+ ions only
+  // (0.6–1.2 mmol/L = 4.2–8.3 mg/L Li+, matching group_id "Li" PK curve).
   'journal_lithium_carbonate': TherapeuticRange(
-    lowMax: 22,
-    midMin: 22,
-    midMax: 44,
-    highMax: 56,
+    lowMax: 4.2,
+    midMin: 4.2,
+    midMax: 8.3,
+    highMax: 10.5,
     unit: 'mg/L',
   ),
   'journal_lithium': TherapeuticRange(

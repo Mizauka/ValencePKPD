@@ -74,6 +74,7 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     common: 150,
     strong: 400,
     danger: 700,
+    estimated: true,
   ),
   'journal_caffeine': DosageTiers(
     unit: 'mg',
@@ -82,6 +83,7 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 250,
     danger: 1000,
     maxDaily: 400,
+    estimated: true,
   ),
   'journal_alcohol': DosageTiers(
     unit: 'g',
@@ -89,6 +91,7 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     common: 28,
     strong: 56,
     danger: 85,
+    estimated: true,
   ),
   'journal_ketamine': DosageTiers(
     unit: 'mg',
@@ -96,6 +99,7 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     common: 100,
     strong: 300,
     danger: 450,
+    estimated: true,
   ),
   'journal_lsd': DosageTiers(
     unit: 'µg',
@@ -103,6 +107,7 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     common: 75,
     strong: 150,
     danger: 300,
+    estimated: true,
   ),
   'journal_mdma': DosageTiers(
     unit: 'mg',
@@ -110,6 +115,7 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     common: 80,
     strong: 120,
     danger: 150,
+    estimated: true,
   ),
   'journal_mda': DosageTiers(
     unit: 'mg',
@@ -117,6 +123,7 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     common: 60,
     strong: 100,
     danger: 145,
+    estimated: true,
   ),
   'journal_amphetamine': DosageTiers(
     unit: 'mg',
@@ -124,6 +131,7 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     common: 10,
     strong: 25,
     danger: 50,
+    estimated: true,
   ),
   'journal_dexedrine': DosageTiers(
     unit: 'mg',
@@ -131,6 +139,7 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     common: 10,
     strong: 16,
     danger: 30,
+    estimated: true,
   ),
   'journal_vyvanse': DosageTiers(
     unit: 'mg',
@@ -138,6 +147,7 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     common: 30,
     strong: 60,
     danger: 90,
+    estimated: true,
   ),
   'journal_methamphetamine': DosageTiers(
     unit: 'mg',
@@ -145,6 +155,7 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     common: 10,
     strong: 25,
     danger: 50,
+    estimated: true,
   ),
   'journal_cocaine': DosageTiers(
     unit: 'mg',
@@ -152,6 +163,7 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     common: 75,
     strong: 150,
     danger: 225,
+    estimated: true,
   ),
   'journal_methylphenidate': DosageTiers(
     unit: 'mg',
@@ -159,6 +171,7 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     common: 20,
     strong: 40,
     danger: 60,
+    estimated: true,
   ),
   'journal_modafinil': DosageTiers(
     unit: 'mg',
@@ -167,6 +180,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 300,
     danger: 450,
     maxDaily: 400,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_codeine': DosageTiers(
     unit: 'mg',
@@ -174,6 +189,7 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     common: 100,
     strong: 150,
     danger: 200,
+    estimated: true,
   ),
   'journal_morphine': DosageTiers(
     unit: 'mg',
@@ -181,6 +197,7 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     common: 15,
     strong: 20,
     danger: 30,
+    estimated: true,
   ),
   'journal_oxycodone': DosageTiers(
     unit: 'mg',
@@ -188,6 +205,7 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     common: 10,
     strong: 25,
     danger: 40,
+    estimated: true,
   ),
   'journal_hydrocodone': DosageTiers(
     unit: 'mg',
@@ -195,6 +213,7 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     common: 10,
     strong: 25,
     danger: 40,
+    estimated: true,
   ),
   'journal_tramadol': DosageTiers(
     unit: 'mg',
@@ -212,6 +231,7 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     common: 5,
     strong: 15,
     danger: 30,
+    estimated: true,
   ),
   'journal_heroin': DosageTiers(
     unit: 'mg',
@@ -219,6 +239,7 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     common: 20,
     strong: 35,
     danger: 50,
+    estimated: true,
   ),
   'journal_alprazolam': DosageTiers(
     unit: 'mg',
@@ -227,6 +248,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 1.5,
     danger: 3,
     maxDaily: 4,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_clonazepam': DosageTiers(
     unit: 'mg',
@@ -235,6 +258,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 1.5,
     danger: 3,
     maxDaily: 4,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_diazepam': DosageTiers(
     unit: 'mg',
@@ -253,6 +278,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 2.5,
     danger: 5,
     maxDaily: 6,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_oxazepam': DosageTiers(
     unit: 'mg',
@@ -261,6 +288,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 30,
     danger: 75,
     maxDaily: 120,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_zolpidem': DosageTiers(
     unit: 'mg',
@@ -269,6 +298,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 15,
     danger: 30,
     maxDaily: 10,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_zopiclone': DosageTiers(
     unit: 'mg',
@@ -277,6 +308,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 15,
     danger: 22.5,
     maxDaily: 7.5,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_pregabalin': DosageTiers(
     unit: 'mg',
@@ -294,6 +327,7 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     common: 1,
     strong: 2.5,
     danger: 4,
+    estimated: true,
   ),
   'journal_gbl': DosageTiers(
     unit: 'mL',
@@ -301,6 +335,7 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     common: 0.9,
     strong: 1.5,
     danger: 3,
+    estimated: true,
   ),
   'journal_diphenhydramine': DosageTiers(
     unit: 'mg',
@@ -318,13 +353,15 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     common: 2,
     strong: 4,
     danger: 8,
+    estimated: true,
   ),
   'journal_cannabis': DosageTiers(
-    unit: 'mg',
+    unit: 'mg THC',
     light: 2.5,
     common: 5,
     strong: 10,
     danger: 25,
+    estimated: true,
   ),
   'journal_dmt': DosageTiers(
     unit: 'mg',
@@ -332,6 +369,7 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     common: 10,
     strong: 15,
     danger: 20,
+    estimated: true,
   ),
   'journal_mescaline': DosageTiers(
     unit: 'mg',
@@ -339,8 +377,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     common: 200,
     strong: 400,
     danger: 800,
+    estimated: true,
   ),
-  // Mood stabilizers & anticonvulsants (clinical daily dose tiers)
   'journal_lithium_carbonate': DosageTiers(
     unit: 'mg',
     light: 300,
@@ -348,6 +386,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 1500,
     danger: 2100,
     maxDaily: 1800,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_lithium': DosageTiers(
     unit: 'mg',
@@ -356,6 +396,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 1500,
     danger: 2100,
     maxDaily: 1800,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_valproic_acid': DosageTiers(
     unit: 'mg',
@@ -364,6 +406,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 1500,
     danger: 2500,
     maxDaily: 2000,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_carbamazepin': DosageTiers(
     unit: 'mg',
@@ -372,6 +416,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 800,
     danger: 1600,
     maxDaily: 1200,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_oxcarbazepine': DosageTiers(
     unit: 'mg',
@@ -413,7 +459,6 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     maxSingle: 1200,
     dangerSingle: 3600,
   ),
-  // Antipsychotics
   'journal_aripiprazole': DosageTiers(
     unit: 'mg',
     light: 5,
@@ -421,6 +466,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 20,
     danger: 35,
     maxDaily: 30,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_quetiapine': DosageTiers(
     unit: 'mg',
@@ -441,6 +488,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 20,
     danger: 30,
     maxDaily: 20,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_risperidone': DosageTiers(
     unit: 'mg',
@@ -461,6 +510,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 10,
     danger: 25,
     maxDaily: 20,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_chlorpromazine': DosageTiers(
     unit: 'mg',
@@ -469,6 +520,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 400,
     danger: 1000,
     maxDaily: 800,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_amisulpride': DosageTiers(
     unit: 'mg',
@@ -487,8 +540,9 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 160,
     danger: 240,
     maxDaily: 160,
+    scope: 'daily',
+    estimated: true,
   ),
-  // Antidepressants & anxiolytics
   'journal_bupropion': DosageTiers(
     unit: 'mg',
     light: 150,
@@ -496,6 +550,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 450,
     danger: 600,
     maxDaily: 450,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_sertraline': DosageTiers(
     unit: 'mg',
@@ -504,6 +560,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 200,
     danger: 300,
     maxDaily: 200,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_venlafaxine': DosageTiers(
     unit: 'mg',
@@ -524,6 +582,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 200,
     danger: 350,
     maxDaily: 300,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_trazodone': DosageTiers(
     unit: 'mg',
@@ -532,6 +592,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 300,
     danger: 600,
     maxDaily: 400,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_citalopram': DosageTiers(
     unit: 'mg',
@@ -540,6 +602,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 40,
     danger: 60,
     maxDaily: 40,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_escitalopram': DosageTiers(
     unit: 'mg',
@@ -548,6 +612,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 20,
     danger: 35,
     maxDaily: 20,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_fluoxetine': DosageTiers(
     unit: 'mg',
@@ -556,6 +622,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 60,
     danger: 100,
     maxDaily: 80,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_paroxetine': DosageTiers(
     unit: 'mg',
@@ -600,6 +668,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 45,
     danger: 75,
     maxDaily: 45,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_amitriptyline': DosageTiers(
     unit: 'mg',
@@ -608,6 +678,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 150,
     danger: 300,
     maxDaily: 150,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_clomipramine': DosageTiers(
     unit: 'mg',
@@ -628,6 +700,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 150,
     danger: 300,
     maxDaily: 200,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_nortriptyline': DosageTiers(
     unit: 'mg',
@@ -636,6 +710,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 150,
     danger: 200,
     maxDaily: 150,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_atomoxetine': DosageTiers(
     unit: 'mg',
@@ -644,6 +720,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 100,
     danger: 140,
     maxDaily: 100,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_vortioxetine': DosageTiers(
     unit: 'mg',
@@ -652,6 +730,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 20,
     danger: 30,
     maxDaily: 20,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_vilazodone': DosageTiers(
     unit: 'mg',
@@ -660,6 +740,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 40,
     danger: 60,
     maxDaily: 40,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_buspirone': DosageTiers(
     unit: 'mg',
@@ -668,6 +750,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 45,
     danger: 75,
     maxDaily: 60,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_hydroxyzine': DosageTiers(
     unit: 'mg',
@@ -676,6 +760,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 100,
     danger: 200,
     maxDaily: 100,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_baclofen': DosageTiers(
     unit: 'mg',
@@ -684,6 +770,8 @@ const Map<String, DosageTiers> _kCuratedDosageTiers = {
     strong: 60,
     danger: 100,
     maxDaily: 80,
+    scope: 'daily',
+    estimated: true,
   ),
   'journal_propranolol': DosageTiers(
     unit: 'mg',
@@ -930,14 +1018,24 @@ DoseSeverityEvaluation evaluateDoseLoad({
   }
 
   if (daily > 0) {
-    if (isDailyScope) {
+    final maxDaily = tiers.maxDaily;
+    if (isDailyScope || maxDaily == null || maxDaily <= 0) {
       dailyTier = _tierForAmount(daily, tiers);
       if (tiers.danger > 0 && daily / tiers.danger > dangerRatio) {
         dangerRatio = daily / tiers.danger;
       }
+    } else {
+      if (daily / maxDaily > dangerRatio) dangerRatio = daily / maxDaily;
+      if (tiers.danger > maxDaily && tiers.danger > 0 && daily >= tiers.danger) {
+        dailyTier = DoseSeverityTier.danger;
+        if (daily / tiers.danger > dangerRatio) {
+          dangerRatio = daily / tiers.danger;
+        }
+      } else if (daily > maxDaily) {
+        dailyTier = DoseSeverityTier.strong;
+      }
     }
-    final maxDaily = tiers.maxDaily;
-    if (maxDaily != null && maxDaily > 0) {
+    if (isDailyScope && maxDaily != null && maxDaily > 0) {
       if (daily / maxDaily > dangerRatio) dangerRatio = daily / maxDaily;
       if (daily > maxDaily) {
         dailyTier = dailyTier == null

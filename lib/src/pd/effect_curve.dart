@@ -918,13 +918,14 @@ double resolveMolecularKe0(DrugRecord drug) {
   final ke0 = resolveMolecularKe0(drug);
 
   final ceVals = List<double>.filled(grid.length, 0.0);
-  var ce = EffectSeries._interp(pk.timeH, pk.concentrations, grid.first);
+  final effConc = pk.effectiveConcentrations;
+  var ce = EffectSeries._interp(pk.timeH, effConc, grid.first);
   ceVals[0] = ce;
   var prevC = ce;
 
   for (var i = 1; i < grid.length; i++) {
     final dt = grid[i] - grid[i - 1];
-    final curC = EffectSeries._interp(pk.timeH, pk.concentrations, grid[i]);
+    final curC = EffectSeries._interp(pk.timeH, effConc, grid[i]);
     if (dt > 0) {
       ce = stepFirstOrderLinearRamp(ce, prevC, curC, ke0, dt);
       if (ce < 0) ce = 0.0;
@@ -1007,23 +1008,26 @@ _computeOccupancyProfile({
   if (occProfile == null) {
     final txRange = resolveTherapeuticRange(drug);
     if (txRange != null && txRange.midMin > 0 && txRange.midMax > txRange.midMin) {
+      final convMw = pk.molecularWeight > 0
+          ? pk.molecularWeight
+          : drug.effectiveMolarWeight;
       final midMinConv = convertConcentration(
         txRange.midMin,
         txRange.unit,
         pkUnit,
-        drug.molecularWeight,
+        convMw,
       );
       final midMaxConv = convertConcentration(
         txRange.midMax,
         txRange.unit,
         pkUnit,
-        drug.molecularWeight,
+        convMw,
       );
       final highMaxConv = convertConcentration(
         txRange.highMax,
         txRange.unit,
         pkUnit,
-        drug.molecularWeight,
+        convMw,
       );
       final scaleTop = math.max(
         highMaxConv > 0 ? highMaxConv : midMaxConv * 1.25,

@@ -294,14 +294,24 @@ enum VdBasis {
   const VdBasis(this.id);
   final String id;
 
+  static bool isExplicitUnknown(String? raw) =>
+      raw != null && raw.trim().toLowerCase() == 'unknown';
+
   static VdBasis? tryFromId(String? raw) {
-    if (raw == null || raw.trim().isEmpty) return null;
+    if (raw == null || raw.trim().isEmpty || isExplicitUnknown(raw)) {
+      return null;
+    }
     return switch (raw.trim().toLowerCase().replaceAll('-', '_')) {
       'vss' || 'v_ss' || 'steady_state' => VdBasis.vss,
       'vz' || 'v_z' || 'terminal' || 'v_beta' || 'vbeta' => VdBasis.vz,
       'v1' || 'v_1' || 'vc' || 'v_c' || 'central' => VdBasis.v1,
       'vd_over_f' ||
       'vd/f' ||
+      'vdf' ||
+      'vd_f' ||
+      'v1/f' ||
+      'vss/f' ||
+      'vz/f' ||
       'v_over_f' ||
       'v/f' ||
       'apparent' ||
@@ -472,6 +482,7 @@ class DosageTiers {
   static DosageTiers? tryFromJson(
     Map<String, dynamic> json, {
     String fallbackUnit = 'mg',
+    String fallbackScope = 'single',
   }) {
     final light = (json['light'] as num?)?.toDouble();
     final common = (json['common'] as num?)?.toDouble();
@@ -496,6 +507,10 @@ class DosageTiers {
     final rawSource = json['source']?.toString().trim();
     final maxSingle = (json['max_single'] as num?)?.toDouble();
     final dangerSingle = (json['danger_single'] as num?)?.toDouble();
+    final rawScope = json['scope']?.toString().trim();
+    final resolvedScope = (rawScope == 'daily' || rawScope == 'single')
+        ? rawScope!
+        : (fallbackScope == 'daily' ? 'daily' : 'single');
     return DosageTiers(
       unit: rawUnit.isNotEmpty ? rawUnit : fallbackUnit,
       light: light,
@@ -505,7 +520,7 @@ class DosageTiers {
       maxDaily: (maxDaily != null && maxDaily.isFinite && maxDaily > 0)
           ? maxDaily
           : null,
-      scope: json['scope'] == 'daily' ? 'daily' : 'single',
+      scope: resolvedScope,
       maxSingle: (maxSingle != null && maxSingle.isFinite && maxSingle > 0)
           ? maxSingle
           : null,
@@ -544,13 +559,16 @@ class ActiveMetaboliteSpec {
     required this.volumeOfDistribution,
     this.molecularWeight,
     this.potencyRatio = 1.0,
+    this.presystemic = false,
+    this.oralAbsorptionFrac = 1.0,
+    this.activeMoietySum,
     this.ddiClass,
   });
 
   final String name;
   final String? zhName;
 
-  /// Fraction of absorbed parent converted to this active metabolite in `(0, 1]`.
+  /// Fraction of absorbed/eliminated parent converted to this active metabolite in `(0, 1]`.
   final double formationFrac;
 
   /// Metabolite elimination half-life in hours (`> 0`).
@@ -563,7 +581,22 @@ class ActiveMetaboliteSpec {
   final double? molecularWeight;
 
   /// Relative pharmacodynamic potency weight versus parent (`> 0`, default `1.0`).
+  /// Drives PD/tolerance (`effectConcentrations`) only — never physical PK mass.
   final double potencyRatio;
+
+  /// True when presystemic hepatic/gut first-pass extraction `(f_a - F_parent)`
+  /// converts directly to this active metabolite at rate `ka` (§30.11).
+  final bool presystemic;
+
+  /// Oral intestinal absorption fraction `f_a` in `(0, 1]` (default `1.0`).
+  final double oralAbsorptionFrac;
+
+  /// Explicit override for whether `SimulationOutput.concentrations` reports the
+  /// unweighted physical active-moiety sum (`parent + metabolite`) matching
+  /// AGNP active-moiety TDM ranges. Defaults to `potencyRatio == 1.0`.
+  final bool? activeMoietySum;
+
+  bool get includeInPkSum => activeMoietySum ?? (potencyRatio == 1.0);
 
   /// Optional independent DDI class ID for the metabolite.
   final String? ddiClass;
@@ -634,13 +667,41 @@ class ActiveMetaboliteSpec {
     final mw = parsePositiveNum('molecular_weight');
     if (mw != null && mw.isNaN) return null;
 
-    // A legacy `k_form` field in dataset JSON is ignored (not validated,
-    // not round-tripped): metabolite formation is governed by the parent's
-    // total elimination pole, so a separate formation rate would break
-    // mass balance. Dataset owners should drop the field.
-
     final potency = parsePositiveNum('potency_ratio');
     if (potency != null && potency.isNaN) return null;
+
+    var presystemic = false;
+    if (raw.containsKey('presystemic') && raw['presystemic'] != null) {
+      if (raw['presystemic'] is bool) {
+        presystemic = raw['presystemic'] as bool;
+      } else if (strict) {
+        throw FormatException(
+          'DrugRecord("$drugId") active_metabolite "presystemic" must be a bool',
+        );
+      }
+    }
+
+    final oralAbs = parsePositiveNum('oral_absorption_frac');
+    if (oralAbs != null && (oralAbs.isNaN || oralAbs > 1.0)) {
+      if (strict) {
+        throw FormatException(
+          'DrugRecord("$drugId") active_metabolite "oral_absorption_frac" must be in (0, 1]',
+        );
+      }
+      return null;
+    }
+
+    bool? activeMoietySum;
+    if (raw.containsKey('active_moiety_sum') &&
+        raw['active_moiety_sum'] != null) {
+      if (raw['active_moiety_sum'] is bool) {
+        activeMoietySum = raw['active_moiety_sum'] as bool;
+      } else if (strict) {
+        throw FormatException(
+          'DrugRecord("$drugId") active_metabolite "active_moiety_sum" must be a bool',
+        );
+      }
+    }
 
     String? zhName;
     if (raw.containsKey('zh_name') && raw['zh_name'] != null) {
@@ -678,6 +739,9 @@ class ActiveMetaboliteSpec {
       volumeOfDistribution: vd,
       molecularWeight: mw,
       potencyRatio: potency ?? 1.0,
+      presystemic: presystemic,
+      oralAbsorptionFrac: oralAbs ?? 1.0,
+      activeMoietySum: activeMoietySum,
       ddiClass: ddiClass,
     );
   }
@@ -690,6 +754,9 @@ class ActiveMetaboliteSpec {
     volumeOfDistribution: volumeOfDistribution,
     molecularWeight: molecularWeight,
     potencyRatio: potencyRatio,
+    presystemic: presystemic,
+    oralAbsorptionFrac: oralAbsorptionFrac,
+    activeMoietySum: activeMoietySum,
     ddiClass: ddiClass,
   );
 
@@ -701,6 +768,10 @@ class ActiveMetaboliteSpec {
     'volume_of_distribution': volumeOfDistribution,
     'molecular_weight': ?molecularWeight,
     if (potencyRatio != 1.0) 'potency_ratio': potencyRatio,
+    if (presystemic) 'presystemic': true,
+    if ((oralAbsorptionFrac - 1.0).abs() > 1e-9)
+      'oral_absorption_frac': oralAbsorptionFrac,
+    if (activeMoietySum != null) 'active_moiety_sum': activeMoietySum,
     if (ddiClass != null && ddiClass!.isNotEmpty) 'ddi_class': ddiClass,
   };
 }
@@ -714,6 +785,7 @@ class DrugRecord {
     this.tags = const [],
     this.category,
     this.ddiClass,
+    this.ddiClassConfirmedNone = false,
     this.secondaryDdiClasses = const [],
     this.aliasOf,
     this.pdMode,
@@ -756,6 +828,22 @@ class DrugRecord {
   final List<String> tags;
   final String? category;
   final String? ddiClass;
+
+  /// True when `ddi_class_status == "none_confirmed"` (§30.6): prevents
+  /// [classifyDrugDdiGroup] from falling back to [category] or [source].
+  final bool ddiClassConfirmedNone;
+
+  /// Effective molar mass per mole of active dissociated species (`g/mol`),
+  /// accounting for `parameters['molar_stoichiometry']` (e.g. `2.0` for
+  /// `Li2CO3 -> 2 Li+`, giving `73.89 / 2 = 36.945 g/mol-Li+`).
+  double get effectiveMolarWeight {
+    if (molecularWeight <= 0) return 0.0;
+    final stoich = parameters['molar_stoichiometry'];
+    if (stoich != null && stoich.isFinite && stoich > 0) {
+      return molecularWeight / stoich;
+    }
+    return molecularWeight;
+  }
 
   /// Additional DDI class ids (`secondary_ddi_classes`) evaluated alongside
   /// the primary [ddiClass], e.g. an antiretroviral whose primary class is
@@ -1064,12 +1152,13 @@ class DrugRecord {
             }
           }
           if (v.containsKey('vd_basis') && v['vd_basis'] != null) {
-            final parsedBasis = VdBasis.tryFromId(v['vd_basis'].toString());
+            final rawRouteBasis = v['vd_basis'].toString();
+            final parsedBasis = VdBasis.tryFromId(rawRouteBasis);
             if (parsedBasis != null) {
               routeVdBasis[k.toString().toLowerCase()] = parsedBasis;
-            } else if (strict) {
+            } else if (strict && !VdBasis.isExplicitUnknown(rawRouteBasis)) {
               throw FormatException(
-                'DrugRecord("$drugId") route_params["$k"] has unknown vd_basis: "${v['vd_basis']}"',
+                'DrugRecord("$drugId") route_params["$k"] has unknown vd_basis: "$rawRouteBasis"',
               );
             }
           }
@@ -1106,7 +1195,12 @@ class DrugRecord {
     Map<String, DosageTiers>? routeDosageTiers;
     if (raw['dosage_tiers'] is Map) {
       final dtMap = Map<String, dynamic>.from(raw['dosage_tiers'] as Map);
-      dosageTiers = DosageTiers.tryFromJson(dtMap, fallbackUnit: doseUnit);
+      final outerScope = dtMap['scope'] == 'daily' ? 'daily' : 'single';
+      dosageTiers = DosageTiers.tryFromJson(
+        dtMap,
+        fallbackUnit: doseUnit,
+        fallbackScope: outerScope,
+      );
       if (dtMap['routes'] is Map) {
         final parsedRoutes = <String, DosageTiers>{};
         (dtMap['routes'] as Map).forEach((rk, rv) {
@@ -1114,6 +1208,7 @@ class DrugRecord {
             final rt = DosageTiers.tryFromJson(
               Map<String, dynamic>.from(rv),
               fallbackUnit: dosageTiers?.unit ?? doseUnit,
+              fallbackScope: dosageTiers?.scope ?? outerScope,
             );
             if (rt != null) {
               parsedRoutes[rk.toString().trim().toLowerCase()] = rt;
@@ -1209,22 +1304,19 @@ class DrugRecord {
         raw['vd_basis'] ??
         (rawParams is Map ? rawParams['vd_basis'] : null);
     if (rawVdBasis != null) {
-      vdBasis = VdBasis.tryFromId(rawVdBasis.toString());
-      if (vdBasis == null && strict) {
+      final rawBasisStr = rawVdBasis.toString();
+      vdBasis = VdBasis.tryFromId(rawBasisStr);
+      if (vdBasis == null &&
+          strict &&
+          !VdBasis.isExplicitUnknown(rawBasisStr)) {
         throw FormatException(
           'DrugRecord("$drugId") has unknown vd_basis: "$rawVdBasis"',
         );
       }
     }
 
-    // estimated_pk: legacy blanket bool, or per-parameter declaration as
-    // a map (`{"half_life": true, "ka": false}`), a list of parameter
-    // names (`["half_life", "ka"]`), or a nested
-    // `{"parameters": [...]}` / `{"estimated_parameters": [...]}`.
-    // Top-level `estimated_parameters` / `estimated_pk_parameters`
-    // (list or map) are accepted as aliases. The blanket form is kept
-    // as the `'*'` entry so [DrugRecord.isPkParameterEstimated] and
-    // round-tripping stay unambiguous.
+    // estimated_pk / estimated_params (§30.13): legacy blanket bool, or
+    // per-parameter declaration as map/list.
     final estimatedPkParameters = <String>{};
     void collectEstimated(dynamic value, String field) {
       if (value == null || value == false) return;
@@ -1251,9 +1343,28 @@ class DrugRecord {
             collectEstimated(v, field);
           } else if (v == true && key.isNotEmpty) {
             estimatedPkParameters.add(key);
-          } else if (v != false && strict) {
+          } else if (v == false || v == null) {
+            // Explicitly measured/unestimated parameter.
+          } else if (v is String) {
+            final sv = v.trim().toLowerCase();
+            if (sv.isEmpty ||
+                sv == 'measured' ||
+                sv == 'sourced' ||
+                sv == 'false' ||
+                sv == 'no' ||
+                sv == 'none') {
+              // Explicitly measured/sourced marker (§30.13).
+            } else if (key.isNotEmpty) {
+              estimatedPkParameters.add(key);
+            }
+          } else if (v is Map &&
+              (v['estimated'] is bool || v['estimated'] == null)) {
+            if (v['estimated'] == true && key.isNotEmpty) {
+              estimatedPkParameters.add(key);
+            }
+          } else if (strict) {
             throw FormatException(
-              'DrugRecord("$drugId") "$field"["$key"] must be a bool',
+              'DrugRecord("$drugId") "$field"["$key"] must be a bool, string marker, or {estimated: bool}',
             );
           }
         });
@@ -1267,11 +1378,46 @@ class DrugRecord {
     }
 
     collectEstimated(raw['estimated_pk'], 'estimated_pk');
+    collectEstimated(raw['estimated_params'], 'estimated_params');
     collectEstimated(raw['estimated_parameters'], 'estimated_parameters');
     collectEstimated(
       raw['estimated_pk_parameters'],
       'estimated_pk_parameters',
     );
+    // When specific per-parameter estimates exist alongside a legacy
+    // `estimated_pk: true` flag, keep the granular parameter names instead of
+    // masking sourced parameters with '*' (§30.13).
+    if (estimatedPkParameters.length > 1 &&
+        estimatedPkParameters.contains('*') &&
+        (raw['estimated_params'] is Map ||
+            raw['estimated_parameters'] is Map ||
+            raw['estimated_pk_parameters'] is Map)) {
+      estimatedPkParameters.remove('*');
+    }
+
+    final rawDdiClass = raw['ddi_class']?.toString().trim();
+    final primaryDdiClass =
+        (rawDdiClass != null && rawDdiClass.isNotEmpty) ? rawDdiClass : null;
+    var ddiClassConfirmedNone = false;
+    if (raw.containsKey('ddi_class_status') &&
+        raw['ddi_class_status'] != null) {
+      final rawStatus = raw['ddi_class_status'];
+      if (rawStatus == 'none_confirmed') {
+        if (primaryDdiClass != null) {
+          if (strict) {
+            throw FormatException(
+              'DrugRecord("$drugId") cannot set both ddi_class="$primaryDdiClass" and ddi_class_status="none_confirmed"',
+            );
+          }
+        } else {
+          ddiClassConfirmedNone = true;
+        }
+      } else if (strict) {
+        throw FormatException(
+          'DrugRecord("$drugId") has unknown ddi_class_status: "$rawStatus"',
+        );
+      }
+    }
 
     final secondaryDdiClasses = <String>[];
     final rawSecondary = raw['secondary_ddi_classes'];
@@ -1283,7 +1429,6 @@ class DrugRecord {
           );
         }
       } else {
-        final primary = raw['ddi_class']?.toString().trim();
         for (final entry in rawSecondary) {
           if (entry is! String || entry.trim().isEmpty) {
             if (strict) {
@@ -1294,7 +1439,7 @@ class DrugRecord {
             continue;
           }
           final cls = entry.trim();
-          if (cls != primary && !secondaryDdiClasses.contains(cls)) {
+          if (cls != primaryDdiClass && !secondaryDdiClasses.contains(cls)) {
             secondaryDdiClasses.add(cls);
           }
         }
@@ -1332,7 +1477,8 @@ class DrugRecord {
           (raw['tags'] as List<dynamic>?)?.map((e) => e.toString()).toList() ??
           const [],
       category: raw['category']?.toString(),
-      ddiClass: raw['ddi_class']?.toString(),
+      ddiClass: primaryDdiClass,
+      ddiClassConfirmedNone: ddiClassConfirmedNone,
       secondaryDdiClasses: List.unmodifiable(secondaryDdiClasses),
       aliasOf: aliasOf,
       pdMode: PdMode.fromId(raw['pd_mode']?.toString()),
@@ -1388,6 +1534,8 @@ class DrugRecord {
     if (tags.isNotEmpty) 'tags': tags,
     if (category != null) 'category': category,
     if (ddiClass != null && ddiClass!.isNotEmpty) 'ddi_class': ddiClass,
+    if (ddiClassConfirmedNone && (ddiClass == null || ddiClass!.isEmpty))
+      'ddi_class_status': 'none_confirmed',
     if (secondaryDdiClasses.isNotEmpty)
       'secondary_ddi_classes': secondaryDdiClasses,
     if (aliasOf != null && aliasOf!.isNotEmpty) 'alias_of': aliasOf,
@@ -1548,6 +1696,7 @@ class SimulationOutput {
     required this.displayUnit,
     required this.molecularWeight,
     this.metaboliteConcentrations,
+    this.effectConcentrations,
     this.activeMetaboliteName,
     this.betaTargetUnreachable = false,
     this.betaTargetNearSingular = false,
@@ -1586,10 +1735,18 @@ class SimulationOutput {
   /// scaling do not move it. Consumers should surface this so a fitted
   /// clearance is not read as identified from the terminal slope.
   final bool halfLifeApparent;
-  /// Optional potency-weighted active metabolite concentration trajectory
-  /// aligned with [timeH] (already included in total active-moiety
-  /// [concentrations] when present).
+
+  /// Physical (unweighted) active metabolite plasma concentration trajectory
+  /// in [displayUnit], aligned with [timeH].
   final List<double>? metaboliteConcentrations;
+
+  /// Potency-weighted parent-equivalent concentration (`C_parent + potencyRatio * C_met`)
+  /// driving PD receptor effect, tolerance, and DDI clearance-tail scanning
+  /// without contaminating physical PK [concentrations] (§30.11).
+  final List<double>? effectConcentrations;
+
+  List<double> get effectiveConcentrations =>
+      effectConcentrations ?? concentrations;
 
   /// Name of the active metabolite contributing to [metaboliteConcentrations].
   final String? activeMetaboliteName;

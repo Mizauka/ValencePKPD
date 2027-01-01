@@ -98,10 +98,11 @@ double activeMetaboliteAmount({
   required double formationFrac,
   double molarMassRatio = 1.0,
   bool isIvBolus = false,
+  bool presystemic = false,
+  double oralAbsorptionFrac = 1.0,
 }) {
   if (tau < 0 ||
       doseMg <= 0 ||
-      parentF <= 0 ||
       formationFrac <= 0 ||
       !parentKe.isFinite ||
       parentKe <= 0 ||
@@ -109,12 +110,37 @@ double activeMetaboliteAmount({
     return 0.0;
   }
   final effectiveParentKe = parentKe;
-  final fMet = parentF * formationFrac * molarMassRatio;
-  if (fMet <= 0 || !fMet.isFinite) return 0.0;
-  if (isIvBolus || ka <= 0) {
-    return stable2StepAmount(tau, doseMg, fMet, effectiveParentKe, kElimMet);
+  var total = 0.0;
+  if (parentF > 0) {
+    final fMetSys = parentF * formationFrac * molarMassRatio;
+    if (fMetSys > 0 && fMetSys.isFinite) {
+      total += (isIvBolus || ka <= 0)
+          ? stable2StepAmount(tau, doseMg, fMetSys, effectiveParentKe, kElimMet)
+          : stable3StepAmount(
+              tau,
+              doseMg,
+              fMetSys,
+              ka,
+              effectiveParentKe,
+              kElimMet,
+            );
+    }
   }
-  return stable3StepAmount(tau, doseMg, fMet, ka, effectiveParentKe, kElimMet);
+  // Presystemic hepatic/gut first-pass conversion (§30.11): fraction
+  // max(0, f_a - F_parent) * f_m enters the metabolite compartment directly at
+  // absorption rate ka without traversing systemic parent distribution.
+  if (presystemic && !isIvBolus && ka > 0) {
+    final fa = oralAbsorptionFrac.clamp(0.0, 1.0);
+    final firstPassExtracted = fa - math.max(0.0, parentF);
+    if (firstPassExtracted > 1e-9) {
+      final fMetFirstPass =
+          firstPassExtracted * formationFrac * molarMassRatio;
+      if (fMetFirstPass > 0 && fMetFirstPass.isFinite) {
+        total += stable2StepAmount(tau, doseMg, fMetFirstPass, ka, kElimMet);
+      }
+    }
+  }
+  return total;
 }
 
 double ivBolusAmount(double tau, double doseMg, double ke, [double f = 1.0]) {

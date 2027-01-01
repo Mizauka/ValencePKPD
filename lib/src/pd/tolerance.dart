@@ -752,7 +752,7 @@ enum Ec50Anchor {
   required double weightKg,
 }) {
   var pkPeak = 0.0;
-  for (final v in pk.concentrations) {
+  for (final v in pk.effectiveConcentrations) {
     if (v > pkPeak) pkPeak = v;
   }
 
@@ -891,7 +891,7 @@ double _evalStimulusAt({
 }) {
   // 1. Saturated PK receptor occupancy S(t) = C(t) / (C(t) + EC50) in [0, 1)
   if (pk != null && pkEc50 != null && pkEc50 > 1e-9) {
-    final c = _interpSeries(pk.timeH, pk.concentrations, timeH);
+    final c = _interpSeries(pk.timeH, pk.effectiveConcentrations, timeH);
     if (c <= 1e-9) return 0.0;
     final n = profile.hillN;
     if ((n - 1.0).abs() <= 1e-6) {
@@ -1111,7 +1111,11 @@ List<SubstanceToleranceState> computeToleranceStates({
       final t = grid[i];
       double u;
       if (entry.pk != null && entry.pkEc50 != null && entry.pkEc50! > 1e-9) {
-        final c = _interpSeries(entry.pk!.timeH, entry.pk!.concentrations, t);
+        final c = _interpSeries(
+          entry.pk!.timeH,
+          entry.pk!.effectiveConcentrations,
+          t,
+        );
         if (c <= 1e-9) {
           u = 0.0;
         } else {

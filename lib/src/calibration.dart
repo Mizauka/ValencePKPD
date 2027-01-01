@@ -544,6 +544,14 @@ SimulationOutput applyCalibrationToSimulationOutput(
           return met[i] * (out[i] / base);
         })
       : null;
+  final eff = sim.effectConcentrations;
+  final scaledEff = (eff != null && eff.length == n)
+      ? List<double>.generate(n, (i) {
+          final base = sim.concentrations[i];
+          if (!base.isFinite || base <= 0 || !eff[i].isFinite) return 0.0;
+          return eff[i] * (out[i] / base);
+        })
+      : null;
   return SimulationOutput(
     timeH: sim.timeH,
     concentrations: out,
@@ -553,6 +561,7 @@ SimulationOutput applyCalibrationToSimulationOutput(
     displayUnit: sim.displayUnit,
     molecularWeight: sim.molecularWeight,
     metaboliteConcentrations: scaledMet,
+    effectConcentrations: scaledEff,
     activeMetaboliteName: sim.activeMetaboliteName,
     betaTargetUnreachable: sim.betaTargetUnreachable,
     betaTargetNearSingular: sim.betaTargetNearSingular,

@@ -173,6 +173,12 @@ String? classifyDrugDdiGroup(DrugRecord? drug) {
   if (configured != null && configured.isNotEmpty) {
     return configured;
   }
+  // Respect explicit `ddi_class_status: "none_confirmed"` (§30.6): never
+  // override confirmed-none records (e.g. PAMORAs, EPA fish oil, D2 agonists,
+  // T3, octreotide) with blanket category fallbacks.
+  if (drug.ddiClassConfirmedNone) {
+    return null;
+  }
   if (drug.source == DrugSource.hrt || drug.category == 'Endocrine') {
     return 'hrt_endocrine';
   }
@@ -186,10 +192,6 @@ String? classifyDrugDdiGroup(DrugRecord? drug) {
       nameLow == 'theobromine') {
     return null;
   }
-  // Note: intentionally NO blanket `'Depressant' => 'alcohol_ghb'` fallback.
-  // Ethanol (`alcohol`), GHB/barbiturates (`alcohol_ghb`), BZDs, mood
-  // stabilizers, gabapentinoids, sedating antidepressants, and antihistamines
-  // have distinct clinical pharmacology and must be classified explicitly.
   return switch (drug.category) {
     'Antipsychotic' => 'antipsychotic',
     'Opioid' => 'opioid',
@@ -204,10 +206,8 @@ String? classifyDrugDdiGroup(DrugRecord? drug) {
 
 /// All DDI classes a drug participates in: the primary class from
 /// [classifyDrugDdiGroup] first (when any), then its
-/// `secondary_ddi_classes` in dataset order, deduplicated.
-///
-/// A drug whose primary classification is null but which declares secondary
-/// classes still participates through those classes alone.
+/// `secondary_ddi_classes` in dataset order, then any distinct
+/// `active_metabolite.ddi_class`, deduplicated.
 List<String> classifyDrugDdiClasses(DrugRecord? drug) {
   if (drug == null) return const [];
   final out = <String>[];
@@ -216,6 +216,10 @@ List<String> classifyDrugDdiClasses(DrugRecord? drug) {
   for (final cls in drug.secondaryDdiClasses) {
     final trimmed = cls.trim();
     if (trimmed.isNotEmpty && !out.contains(trimmed)) out.add(trimmed);
+  }
+  final metCls = drug.activeMetabolite?.ddiClass?.trim();
+  if (metCls != null && metCls.isNotEmpty && !out.contains(metCls)) {
+    out.add(metCls);
   }
   return List.unmodifiable(out);
 }
@@ -369,7 +373,7 @@ double? _scanSimulatedPkEndH(
   }
   if (matched == null) return null;
   final xs = matched.timeH;
-  final ys = matched.concentrations;
+  final ys = matched.effectiveConcentrations;
   final n = math.min(xs.length, ys.length);
   var peak = 0.0;
   for (var i = 0; i < n; i++) {
@@ -415,6 +419,12 @@ double resolveDoseActiveEndH(
 
   final rp = drug.routeParams?[rLow];
   final hl = _tryEstimatePkHalfLifeH(drug, dose.route);
+  final metHlRaw = drug.activeMetabolite?.halfLife;
+  final metHl =
+      (metHlRaw != null && metHlRaw.isFinite && metHlRaw > 0) ? metHlRaw : null;
+  final effectiveHl = (hl != null && metHl != null)
+      ? math.max(hl, metHl)
+      : (hl ?? metHl);
   final washoutEndH =
       (drug.ddiWashoutH != null &&
           drug.ddiWashoutH!.isFinite &&
@@ -437,7 +447,7 @@ double resolveDoseActiveEndH(
         }
       }
     }
-    final tail = ((hl ?? 12.0) * 3.0).clamp(4.0, 72.0);
+    final tail = ((effectiveHl ?? 12.0) * 3.0).clamp(4.0, 72.0);
     var endH = dose.timestamp + math.max(0.5, wearH) + tail;
     if (washoutEndH != null && washoutEndH > endH) endH = washoutEndH;
     final simEndH = _scanSimulatedPkEndH(drug, dose, pkResults);
@@ -456,8 +466,10 @@ double resolveDoseActiveEndH(
   if (drug.modelType == ModelType.widmarkBac) {
     pkClearanceEndH =
         dose.timestamp + _estimateWidmarkClearanceSpanH(drug, dose, weightKg);
-  } else if (hl != null) {
-    pkClearanceEndH = dose.timestamp + (hl * 5.0).clamp(6.0, 336.0);
+  } else if (effectiveHl != null) {
+    final maxTail = metHl != null ? 1440.0 : 336.0;
+    pkClearanceEndH =
+        dose.timestamp + (effectiveHl * 5.0).clamp(6.0, maxTail);
   }
 
   final simEndH = _scanSimulatedPkEndH(drug, dose, pkResults);
@@ -513,24 +525,30 @@ const Map<DdiSeverity, int> _kSeverityRank = {
 /// Relative CNS / respiratory sedation potency per DDI class for quantitative
 /// dose-weighted sedation stacking.
 const Map<String, double> _kClassSedationWeight = {
+  'general_anesthetic': 1.00,
   'opioid': 1.00,
   'alcohol_ghb': 1.00,
   'alcohol': 0.90,
   'tramadol': 0.85,
   'benzodiazepine': 0.85,
+  'z_drug': 0.80,
   'dissociative': 0.75,
+  'neurosteroid_gaba': 0.75,
+  'gaba_b_agonist': 0.65,
+  'orexin_antagonist': 0.65,
   'gabapentinoid': 0.55,
   'antipsychotic': 0.45,
   'sedating_antidepressant': 0.45,
-  'sedating_antihistamine': 0.40,
-  'mood_stabilizer_anticonvulsant': 0.30,
-  'z_drug': 0.80,
-  'gaba_b_agonist': 0.65,
   'muscle_relaxant': 0.45,
+  'kava': 0.45,
+  'dxm': 0.45,
+  'sedating_antihistamine': 0.40,
+  'anticholinergic_agent': 0.35,
+  'mood_stabilizer_anticonvulsant': 0.30,
   'enzyme_inducing_anticonvulsant': 0.30,
+  'valproate': 0.30,
   'snri': 0.25,
   'hypotensive_agent': 0.25,
-  'anticholinergic_agent': 0.35,
   'qt_prolonging': 0.10,
   'cyp_inhibitor': 0.10,
 };
@@ -906,7 +924,12 @@ DdiSeverity _maxSeverity(DdiSeverity a, DdiSeverity b) =>
   required _ActiveDrugDoseContext a,
   required _ActiveDrugDoseContext b,
 }) {
-  if (!rule.doseWeighted || !a.hasMeasuredDose || !b.hasMeasuredDose) {
+  final mech = rule.mechanism?.trim();
+  const sedationMechs = {'cns_sedation', 'cns_respiratory_depression'};
+  if (!rule.doseWeighted ||
+      (mech != null && mech.isNotEmpty && !sedationMechs.contains(mech)) ||
+      !a.hasMeasuredDose ||
+      !b.hasMeasuredDose) {
     return (severity: rule.severity, downgraded: false);
   }
 

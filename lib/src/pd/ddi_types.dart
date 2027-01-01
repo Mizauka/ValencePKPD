@@ -58,35 +58,17 @@ bool isVerifiedDdiSource(String source) {
   if (RegExp(r'doi\s*:\s*10\.\d{4,9}/').hasMatch(lower)) return true;
   if (RegExp(r'\bpmid\s*:\s*\d+').hasMatch(lower)) return true;
 
-  // Regulatory / label / guideline bodies anchored at the start.
-  const anchoredMarkers = [
-    'fda ',
-    'fda:',
-    'dailymed',
-    'ema ',
-    'ema:',
-    'who ',
-    'who:',
-    'cdc ',
-    'cdc:',
-    'crediblemeds',
-    'ags beers',
-    'canmat',
-    'agnp ',
-    'endocrine society',
-    'nccih',
-    'mhra',
-    'tga ',
-    'health canada',
-    'boxed warning',
-    'prescribing information',
-    'summary of product characteristics',
-    'smpc',
-    'chinese pharmacopoeia',
-    'usp ',
-  ];
-  for (final marker in anchoredMarkers) {
-    if (lower.startsWith(marker)) return true;
+  // Regulatory / label / guideline bodies anchored at the start (word boundary
+  // or colon so both 'FDA' / 'CANMAT' and 'FDA DailyMed SPL' verify, while
+  // 'my blog citing FDA' stays rejected).
+  if (RegExp(
+        r'^(fda|dailymed|ema|who|cdc|crediblemeds|ags beers|canmat|agnp|'
+        r'endocrine society|nccih|mhra|tga|health canada|pmda|nmpa|cfda|nice|'
+        r'stockley|lexicomp|micromedex|boxed warning|prescribing information|'
+        r'summary of product characteristics|smpc|chinese pharmacopoeia|usp)'
+        r'(\b|:)',
+      ).hasMatch(lower)) {
+    return true;
   }
   // Label forms that may follow a product name, e.g.
   // "Valium (diazepam) Prescribing Information (DailyMed)".
@@ -94,9 +76,6 @@ bool isVerifiedDdiSource(String source) {
       lower.contains('(dailymed)') ||
       lower.contains('dailymed spl') ||
       lower.contains('boxed warning')) {
-    // Only when the string is not a free-form claim: require it to
-    // also look like a citation (contains a colon, parenthesis, or
-    // year) rather than a sentence mentioning a label.
     if (text.contains(':') ||
         text.contains('(') ||
         RegExp(r'\b(19|20)\d{2}\b').hasMatch(text)) {
@@ -104,14 +83,15 @@ bool isVerifiedDdiSource(String source) {
     }
   }
 
-  // Author-year literature citation: "Surname & Surname, Journal YYYY"
-  // or "Surname et al., Journal YYYY" / "Surname et al. Journal YYYY".
+  // Author-year or multi-author literature citation:
+  // "Boyer & Shannon, N Engl J Med 2005", "Boyer & Shannon",
+  // "Boustani et al., Aging Health 2008", or "Nayak 2021".
   if (RegExp(
-        r"^[A-Z][A-Za-zÀ-ÖØ-öø-ÿ'’.-]+"
-        r"(?:\s+(?:&|and)\s+[A-Z][A-Za-zÀ-ÖØ-öø-ÿ'’.-]+|\s+et al\.?)?"
-        r"[.,]?\s+.*\b(19|20)\d{2}\b",
-      ).hasMatch(text) &&
-      (text.contains('et al') || text.contains('&') || text.contains(','))) {
+    r"^[A-Z][A-Za-zÀ-ÖØ-öø-ÿ'’.-]+"
+    r"(?:(?:\s+(?:&|and)\s+[A-Z][A-Za-zÀ-ÖØ-öø-ÿ'’.-]+)(?:[.,]?\s+.*)?|"
+    r"(?:\s+et al\.?)?[.,]?\s+.*\b(19|20)\d{2}\b|"
+    r"\s+\b(19|20)\d{2}\b)",
+  ).hasMatch(text)) {
     return true;
   }
   return false;

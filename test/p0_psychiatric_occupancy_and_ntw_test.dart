@@ -139,15 +139,16 @@ void main() {
           displayUnit: 'mg/L',
           mw: 73.89,
         );
-        // Therapeutic window in mg/L: midMin=22 (0.6 mmol/L), midMax=44 (1.2 mmol/L), highMax=56 (1.5 mmol/L toxic)
-        // Test 22 mg/L (min), 33 mg/L (mid), and lethal 74 mg/L (~2.0 mmol/L)
+        // Serum contains dissociated Li+ ions only: midMin=4.2 mg/L (0.6 mmol/L),
+        // midMax=8.3 mg/L (1.2 mmol/L), highMax=10.5 mg/L (1.5 mmol/L toxic).
+        // Test 4.2 mg/L (min), 6.25 mg/L (mid), and lethal 14.0 mg/L (~2.0 mmol/L).
         final pk = SimulationOutput(
           groupId: li.drugId,
           drugName: li.name,
           displayUnit: 'mg/L',
-          molecularWeight: li.molecularWeight,
+          molecularWeight: 6.94,
           timeH: const [0.0, 12.0, 24.0],
-          concentrations: const [22.0, 33.0, 74.0],
+          concentrations: const [4.2, 6.25, 14.0],
         );
         final eff = simulateEffectSeries(
           [
@@ -166,9 +167,9 @@ void main() {
         final s = eff.first;
         expect(s.isLinearPlasmaWindow, isTrue);
         expect(s.clinicalOnset, isEmpty);
-        expect(s.therapeuticLow, closeTo(22.0 / 56.0, 1e-6));
-        expect(s.therapeuticHigh, closeTo(44.0 / 56.0, 1e-6));
-        // Mid therapeutic 33 mg/L is strictly inRange
+        expect(s.therapeuticLow, closeTo(4.2 / 10.5, 1e-6));
+        expect(s.therapeuticHigh, closeTo(8.3 / 10.5, 1e-6));
+        // Mid therapeutic 6.25 mg/L (~0.9 mmol/L) is strictly inRange
         expect(
           evaluateMaintenanceEffectZone(
             s.intensity[1],
@@ -177,7 +178,7 @@ void main() {
           ),
           TherapeuticZoneStatus.inRange,
         );
-        // Lethal 74 mg/L (~2.0 mmol/L) saturates cleanly at 1.0 (NOT compressed to 88.6% Langmuir!)
+        // Lethal 14.0 mg/L (~2.0 mmol/L) saturates cleanly at 1.0 (NOT compressed to 88.6% Langmuir!)
         expect(s.intensity[2], closeTo(1.0, 1e-6));
         expect(
           evaluateMaintenanceEffectZone(

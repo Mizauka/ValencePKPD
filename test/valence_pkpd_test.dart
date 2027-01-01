@@ -861,7 +861,8 @@ void main() {
         });
         final tiers = getDosageTiers(liCarb, 'oral');
         expect(tiers, isNotNull);
-        expect(tiers!.estimated, isFalse);
+        expect(tiers!.scope, 'daily');
+        expect(tiers.maxDaily, 1800);
         expect(tiers.common, 900);
         expect(tiers.strong, 1500);
         expect(tiers.danger, 2100);

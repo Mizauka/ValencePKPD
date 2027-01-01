@@ -45,14 +45,39 @@ List<SimulationOutput> simulatePk({
 
   final grouped = <String, List<({DoseRecord dose, DrugRecord drug})>>{};
   for (final dose in doses) {
-    // Alias entries (brand/salt duplicates) simulate as their canonical
-    // record so historical doses recorded under either id merge.
+    // Alias entries (brand/salt/prodrug duplicates) simulate on their canonical
+    // record so historical doses merge, while preserving the dosed salt/prodrug
+    // molar equivalence factor (§30.14, e.g. Li2CO3 -> Li+, sodium oxybate -> GHB,
+    // clorazepate dipotassium -> clorazepate).
+    final origDrug = drugsById[dose.drugId];
     final drug = resolveAlias(dose.drugId, drugsById);
     if (drug == null) continue;
     if (excludeEffectDrugs && isEffectJournalDrug(drug)) continue;
     final gid = resolveDrugGroupId(drug);
     if (onlyGroupIds != null && !onlyGroupIds.contains(gid)) continue;
-    grouped.putIfAbsent(gid, () => []).add((dose: dose, drug: drug));
+    var effectiveDose = dose;
+    if (origDrug != null &&
+        origDrug.drugId != drug.drugId &&
+        dose.doseAmount > 0) {
+      final aliasScale = _computeAliasDoseEquivalenceScale(
+        origDrug: origDrug,
+        canonicalDrug: drug,
+        drugsById: drugsById,
+      );
+      if ((aliasScale - 1.0).abs() > 1e-9) {
+        effectiveDose = DoseRecord(
+          doseId: dose.doseId,
+          drugId: dose.drugId,
+          doseAmount: dose.doseAmount * aliasScale,
+          timestamp: dose.timestamp,
+          route: dose.route,
+          inputUnit: dose.inputUnit,
+          extras: dose.extras,
+          memberId: dose.memberId,
+        );
+      }
+    }
+    grouped.putIfAbsent(gid, () => []).add((dose: effectiveDose, drug: drug));
   }
 
   final sortedKeys = grouped.keys.toList()..sort();
@@ -354,6 +379,12 @@ IndividualPkMapEstimate? estimateIndividualPkMap({
           for (final c in bestSim.metaboliteConcentrations!)
             c > 0 && c.isFinite ? c * fit.fvMultiplier : 0.0,
         ];
+  final calibratedEff = bestSim.effectConcentrations == null
+      ? null
+      : [
+          for (final c in bestSim.effectConcentrations!)
+            c > 0 && c.isFinite ? c * fit.fvMultiplier : 0.0,
+        ];
   return IndividualPkMapEstimate(
     clMultiplier: fit.clMultiplier,
     fvMultiplier: fit.fvMultiplier,
@@ -373,6 +404,7 @@ IndividualPkMapEstimate? estimateIndividualPkMap({
       displayUnit: bestSim.displayUnit,
       molecularWeight: bestSim.molecularWeight,
       metaboliteConcentrations: calibratedMet,
+      effectConcentrations: calibratedEff,
       activeMetaboliteName: bestSim.activeMetaboliteName,
       betaTargetUnreachable: bestSim.betaTargetUnreachable,
       betaTargetNearSingular: bestSim.betaTargetNearSingular,
@@ -430,7 +462,38 @@ double _computeMolarFactor(
       parent.molecularWeight <= 0) {
     return 1.0;
   }
-  return parent.molecularWeight / drug.molecularWeight;
+  final stoich = drug.parameters['molar_stoichiometry'];
+  final mult = (stoich != null && stoich.isFinite && stoich > 0) ? stoich : 1.0;
+  return (parent.molecularWeight * mult) / drug.molecularWeight;
+}
+
+double _computeAliasDoseEquivalenceScale({
+  required DrugRecord origDrug,
+  required DrugRecord canonicalDrug,
+  required Map<String, DrugRecord> drugsById,
+}) {
+  final canonYield = _computeMolarFactor(canonicalDrug, drugsById);
+  final safeCanonYield =
+      (canonYield.isFinite && canonYield > 0) ? canonYield : 1.0;
+  final origEq = origDrug.parameters['equivalence_factor'];
+  if (origEq != null && origEq.isFinite && origEq > 0) {
+    return origEq / safeCanonYield;
+  }
+  if (origDrug.molecularWeight > 0 && canonicalDrug.molecularWeight > 0) {
+    final origStoich = origDrug.parameters['molar_stoichiometry'];
+    final canonStoich = canonicalDrug.parameters['molar_stoichiometry'];
+    final multOrig =
+        (origStoich != null && origStoich.isFinite && origStoich > 0)
+            ? origStoich
+            : 1.0;
+    final multCanon =
+        (canonStoich != null && canonStoich.isFinite && canonStoich > 0)
+            ? canonStoich
+            : 1.0;
+    return (canonicalDrug.molecularWeight * multOrig) /
+        (origDrug.molecularWeight * multCanon);
+  }
+  return 1.0;
 }
 
 DrugRecord _resolveGroupParent(
@@ -1096,7 +1159,8 @@ SimulationOutput? _simulateGroup({
   final unitFactor = mgPerMlToUnitFactor(displayUnit, molecularWeight);
   final scale = unitFactor / vdMl;
   final totalMg = Float64List(steps);
-  Float64List? metEquivMg;
+  Float64List? metPhysMg;
+  Float64List? effTotalMg;
   String? activeMetName;
 
   for (final d in preparedDoses) {
@@ -1109,24 +1173,43 @@ SimulationOutput? _simulateGroup({
       for (var i = iStart; i <= iEnd; i++) {
         final tau = timeH[i] - t0;
         if (tau >= 0) {
-          totalMg[i] += d.kernel.evalAmount(tau, d.doseAmt);
+          final pVal = d.kernel.evalAmount(tau, d.doseAmt);
+          totalMg[i] += pVal;
+          if (effTotalMg != null) effTotalMg[i] += pVal;
         }
       }
     }
 
     final metKernel = d.metKernel;
-    if (metKernel != null && metKernel.maxTau > 0 && d.doseAmt > 0) {
-      metEquivMg ??= Float64List(steps);
-      activeMetName ??= d.drug.activeMetabolite?.name;
+    final metSpec = d.drug.activeMetabolite;
+    if (metKernel != null &&
+        metSpec != null &&
+        metKernel.maxTau > 0 &&
+        d.doseAmt > 0) {
+      metPhysMg ??= Float64List(steps);
+      if (effTotalMg == null) {
+        effTotalMg = Float64List(steps);
+        for (var i = 0; i < steps; i++) {
+          effTotalMg[i] = totalMg[i];
+        }
+      }
+      activeMetName ??= metSpec.name;
+      final includeInPk = metSpec.includeInPkSum;
+      final potency = metSpec.potencyRatio;
       final iStart = _lowerBound(timeH, t0);
       final iEndExclusive = _upperBound(timeH, t0 + metKernel.maxTau);
       final iEnd = math.min(steps - 1, iEndExclusive - 1);
       for (var i = iStart; i <= iEnd; i++) {
         final tau = timeH[i] - t0;
         if (tau >= 0) {
-          final mVal = metKernel.evalAmount(tau, d.doseAmt);
-          metEquivMg[i] += mVal;
-          totalMg[i] += mVal;
+          final mPhysVal = metKernel.evalAmount(tau, d.doseAmt);
+          metPhysMg[i] += mPhysVal;
+          if (includeInPk) {
+            totalMg[i] += mPhysVal;
+          }
+          // If earlier parent doses were already copied into effTotalMg before
+          // includeInPk added mPhysVal to totalMg, add potency * mPhysVal here.
+          effTotalMg[i] += mPhysVal * potency;
         }
       }
     }
@@ -1136,9 +1219,12 @@ SimulationOutput? _simulateGroup({
     steps,
     (i) => totalMg[i] * scale,
   );
-  final metaboliteConcentrations = metEquivMg == null
+  final metaboliteConcentrations = metPhysMg == null
       ? null
-      : List<double>.generate(steps, (i) => metEquivMg![i] * scale);
+      : List<double>.generate(steps, (i) => metPhysMg![i] * scale);
+  final effectConcentrations = effTotalMg == null
+      ? null
+      : List<double>.generate(steps, (i) => effTotalMg![i] * scale);
 
   return SimulationOutput(
     timeH: timeH,
@@ -1149,6 +1235,7 @@ SimulationOutput? _simulateGroup({
     displayUnit: displayUnit,
     molecularWeight: molecularWeight,
     metaboliteConcentrations: metaboliteConcentrations,
+    effectConcentrations: effectConcentrations,
     activeMetaboliteName: activeMetName,
     betaTargetUnreachable: preparedDoses.any(
       (d) => d.kernel.betaTargetUnreachable,
@@ -1606,11 +1693,16 @@ _DoseKernel? _buildActiveMetaboliteKernel({
       ? (metUnitFactor / parentUnitFactor)
       : 1.0;
 
-  // Convert metabolite mass amount (mg in Vd_met) into potency-weighted
-  // parent-equivalent amount in parent Vd basis so total active moiety sums
-  // cleanly in parent displayUnit (exact for both mass and molar units).
-  final equivScale =
-      (parentVdPerKg / met.volumeOfDistribution) * unitRatio * met.potencyRatio;
+  // Convert metabolite mass amount (mg in Vd_met) into unweighted physical
+  // amount in parent Vd basis so multiplication by `scale = parentUnitFactor / Vd_parent`
+  // yields exact physical metabolite concentration in displayUnit (both mass & molar).
+  final physicalMassScale =
+      (parentVdPerKg / met.volumeOfDistribution) * unitRatio;
+
+  const enteralFirstPassRoutes = {'oral', 'rectal', 'sublingual'};
+  final usePresystemic =
+      met.presystemic && !isIvBolus && enteralFirstPassRoutes.contains(route);
+  final effectiveFa = met.oralAbsorptionFrac.clamp(0.0, 1.0) * molarFactor;
 
   final rates = <double>[
     if (!isIvBolus && ka > 0) ka,
@@ -1634,8 +1726,10 @@ _DoseKernel? _buildActiveMetaboliteKernel({
           formationFrac: met.formationFrac,
           molarMassRatio: mwRatio,
           isIvBolus: isIvBolus,
+          presystemic: usePresystemic,
+          oralAbsorptionFrac: effectiveFa,
         ) *
-        equivScale,
+        physicalMassScale,
     maxTau: maxTau,
     betaTargetUnreachable: false,
     betaTargetNearSingular: false,
